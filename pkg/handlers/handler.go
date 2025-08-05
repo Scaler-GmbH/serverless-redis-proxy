@@ -47,8 +47,9 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		contentType := r.Header.Get("Content-Type")
 
 		if !strings.Contains(contentType, "application/json") {
-			// Raw webdis-like command
-			body, err := io.ReadAll(r.Body)
+			// Raw webdis-like command with size limit (1MB max)
+			limitedReader := io.LimitReader(r.Body, 1024*1024) // 1MB limit
+			body, err := io.ReadAll(limitedReader)
 			if err != nil {
 				telemetry.TrackError("body_read")
 				http.Error(w, "Error reading request body", http.StatusBadRequest)
@@ -56,9 +57,10 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 			}
 			cmd = string(body)
 		} else {
-			// JSON payload (for pipeline commands)
+			// JSON payload (for pipeline commands) with size limit (1MB max)
 			cmd = strings.TrimPrefix(r.URL.Path, "/")
-			decoder := json.NewDecoder(r.Body)
+			limitedReader := io.LimitReader(r.Body, 1024*1024) // 1MB limit
+			decoder := json.NewDecoder(limitedReader)
 			if err := decoder.Decode(&payload); err != nil {
 				telemetry.TrackError("json_parse")
 				http.Error(w, "Bad Request", http.StatusBadRequest)

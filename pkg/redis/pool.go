@@ -5,16 +5,19 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
-// ConnectionPool manages Redis client creation
+// ConnectionPool manages Redis client creation and caching
 type ConnectionPool struct {
 	redisAuth string
 	redisHost string
 	redisPort int
+	clients   map[int]*redis.Client
+	mu        sync.RWMutex
 }
 
 // NewConnectionPool creates a new Redis connection pool
@@ -39,17 +42,36 @@ func NewConnectionPool() (*ConnectionPool, error) {
 		redisAuth: redisAuth,
 		redisHost: redisHost,
 		redisPort: redisPort,
+		clients:   make(map[int]*redis.Client),
 	}, nil
 }
 
-// GetClient returns a Redis client for the specified database
-// Each client has its own built-in connection pooling
+// GetClient returns a cached Redis client for the specified database
+// Creates and caches new clients as needed
 func (p *ConnectionPool) GetClient(dbNumber int) *redis.Client {
+	// Try to get existing client with read lock
+	p.mu.RLock()
+	if client, exists := p.clients[dbNumber]; exists {
+		p.mu.RUnlock()
+		return client
+	}
+	p.mu.RUnlock()
+
+	// Need to create new client, get write lock
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	// Double-check in case another goroutine created it
+	if client, exists := p.clients[dbNumber]; exists {
+		return client
+	}
+
+	// Create new client with proper pooling configuration
 	opts := &redis.Options{
 		Addr:         fmt.Sprintf("%s:%d", p.redisHost, p.redisPort),
 		DB:           dbNumber,
-		PoolSize:     10, // Built-in connection pooling
-		MinIdleConns: 2,  // Keep some idle connections
+		PoolSize:     20, // Increased pool size for better concurrency
+		MinIdleConns: 5,  // Keep more idle connections ready
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
 		PoolTimeout:  10 * time.Second, // Timeout when getting connection from pool
@@ -59,12 +81,24 @@ func (p *ConnectionPool) GetClient(dbNumber int) *redis.Client {
 		opts.Password = p.redisAuth
 	}
 
-	return redis.NewClient(opts)
+	client := redis.NewClient(opts)
+	p.clients[dbNumber] = client
+	return client
 }
 
-// Close is a no-op since we're not caching clients
+// Close closes all cached Redis clients
 func (p *ConnectionPool) Close() error {
-	return nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	var lastErr error
+	for dbNumber, client := range p.clients {
+		if err := client.Close(); err != nil {
+			lastErr = err
+		}
+		delete(p.clients, dbNumber)
+	}
+	return lastErr
 }
 
 // BannedCommands contains the list of banned Redis commands

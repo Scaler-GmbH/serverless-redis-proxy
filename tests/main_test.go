@@ -427,8 +427,30 @@ func TestAuthentication(t *testing.T) {
 	})
 }
 
+func TestFailClosedAuthentication(t *testing.T) {
+	fixture := setupTestFixture(t, false) // No auth configured
+	if fixture == nil {
+		return
+	}
+	defer fixture.cleanup()
+
+	t.Run("PING works without auth when not configured", func(t *testing.T) {
+		recorder := fixture.makeRequest("GET", "/PING", nil, nil)
+		assert.Equal(t, http.StatusOK, recorder.Code)
+
+		response := parseJSONResponse(t, recorder)
+		assert.Contains(t, response, "PING")
+	})
+
+	t.Run("Non-PING commands fail when auth not configured", func(t *testing.T) {
+		recorder := fixture.makeRequest("GET", "/SET/key/value", nil, nil)
+		assert.Equal(t, http.StatusUnauthorized, recorder.Code)
+		assert.Equal(t, "Unauthorized", recorder.Body.String())
+	})
+}
+
 func TestSecurityAndErrorHandling(t *testing.T) {
-	fixture := setupTestFixture(t, false) // No auth for simpler testing
+	fixture := setupTestFixture(t, true) // Use auth for testing security features
 	if fixture == nil {
 		return
 	}
@@ -439,7 +461,7 @@ func TestSecurityAndErrorHandling(t *testing.T) {
 
 		for _, cmd := range bannedCommands {
 			t.Run(fmt.Sprintf("Command %s is banned", cmd), func(t *testing.T) {
-				recorder := fixture.makeRequest("GET", "/"+cmd, nil, nil)
+				recorder := fixture.makeAuthRequest("GET", "/"+cmd, nil, "")
 				assert.Equal(t, http.StatusForbidden, recorder.Code)
 
 				response := parseJSONResponse(t, recorder)
@@ -469,7 +491,7 @@ func TestSecurityAndErrorHandling(t *testing.T) {
 	})
 
 	t.Run("Invalid command format returns 400", func(t *testing.T) {
-		recorder := fixture.makeRequest("GET", "/", nil, nil)
+		recorder := fixture.makeAuthRequest("GET", "/", nil, "")
 		assert.Equal(t, http.StatusBadRequest, recorder.Code)
 	})
 }
@@ -490,7 +512,7 @@ func TestResponseHeaders(t *testing.T) {
 }
 
 func TestEdgeCases(t *testing.T) {
-	fixture := setupTestFixture(t, false)
+	fixture := setupTestFixture(t, true) // Use auth for these tests
 	if fixture == nil {
 		return
 	}
@@ -498,21 +520,21 @@ func TestEdgeCases(t *testing.T) {
 
 	t.Run("URL decoding works correctly", func(t *testing.T) {
 		// Test URL encoded characters
-		recorder := fixture.makeRequest("GET", "/SET/test%20key/test%20value", nil, nil)
+		recorder := fixture.makeAuthRequest("GET", "/SET/test%20key/test%20value", nil, "")
 		assert.Equal(t, http.StatusOK, recorder.Code)
 
-		recorder = fixture.makeRequest("GET", "/GET/test%20key", nil, nil)
+		recorder = fixture.makeAuthRequest("GET", "/GET/test%20key", nil, "")
 		response := parseJSONResponse(t, recorder)
 		assert.Equal(t, "test value", response["GET"])
 	})
 
 	t.Run("Trailing slashes are handled", func(t *testing.T) {
-		recorder := fixture.makeRequest("GET", "/SET/key/value/", nil, nil)
+		recorder := fixture.makeAuthRequest("GET", "/SET/key/value/", nil, "")
 		assert.Equal(t, http.StatusOK, recorder.Code)
 	})
 
 	t.Run("Database number parsing", func(t *testing.T) {
-		recorder := fixture.makeRequest("GET", "/15/SET/key/value", nil, nil)
+		recorder := fixture.makeAuthRequest("GET", "/15/SET/key/value", nil, "")
 		assert.Equal(t, http.StatusOK, recorder.Code)
 	})
 }

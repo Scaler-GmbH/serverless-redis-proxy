@@ -40,9 +40,8 @@ func main() {
 		}
 		// Base64 encode
 		basicAuthPassword = base64.StdEncoding.EncodeToString([]byte(basicAuthPassword))
-		fmt.Println("BASIC_AUTH_PASSWORD", basicAuthPassword)
 	} else {
-		fmt.Println("WARNING: BASIC_AUTH is not set, all requests will be allowed")
+		fmt.Println("WARNING: BASIC_AUTH is not set, only PING requests will be allowed")
 	}
 
 	// Get port from command line or default to 1337

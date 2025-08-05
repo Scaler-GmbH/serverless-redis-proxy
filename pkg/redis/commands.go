@@ -33,9 +33,8 @@ func (p *ConnectionPool) ExecuteCommand(ctx context.Context, command string, dbN
 		}
 	}
 
-	// Get client (go-redis handles connection pooling internally)
+	// Get cached client (reuses existing connections via go-redis's built-in pooling)
 	client := p.GetClient(dbNumber)
-	defer client.Close() // Close client after use since we're not caching
 
 	// Execute the command
 	cmd := redis.NewCmd(ctx, append([]interface{}{command}, args...)...)
@@ -70,9 +69,8 @@ func (p *ConnectionPool) ExecuteCommand(ctx context.Context, command string, dbN
 
 // ExecutePipeline executes multiple Redis commands in a pipeline
 func (p *ConnectionPool) ExecutePipeline(ctx context.Context, dbNumber int, commands []PipelineCommand) *CommandResult {
-	// Get client (go-redis handles connection pooling internally)
+	// Get cached client (reuses existing connections via go-redis's built-in pooling)
 	client := p.GetClient(dbNumber)
-	defer client.Close() // Close client after use since we're not caching
 
 	// Check for banned commands
 	for _, pipeCmd := range commands {
