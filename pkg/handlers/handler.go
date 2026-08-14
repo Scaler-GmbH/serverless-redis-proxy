@@ -114,9 +114,12 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Handle EVALSHA command
 	if strings.ToLower(sanitizedCmd.Command) == "evalsha" {
-		result, err := h.handleEvalsha(ctx, sanitizedCmd)
+		result, collapsed, err := h.handleEvalsha(ctx, sanitizedCmd)
 		if err != nil {
 			backend := h.redisPool.ExecuteRegisteredScript(ctx, sanitizedCmd.DBNumber, sanitizedCmd.Args)
+			if backend.DatabaseCollapsed {
+				w.Header().Set("X-Proxy-Database-Collapsed", "true")
+			}
 			if backend.Success {
 				h.writeJSONResponse(w, map[string]interface{}{"EVALSHA": backend.Result}, "EVALSHA")
 				return
@@ -124,6 +127,10 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 			h.writeErrorResponse(w, backend.Error, backend.Status, "EVALSHA")
 			return
 		} else {
+			if collapsed {
+				w.Header().Set("X-Proxy-Database-Collapsed", "true")
+				telemetry.TrackDatabaseCollapse("evalsha")
+			}
 			h.writeJSONResponse(w, map[string]interface{}{
 				sanitizedCmd.Command: result,
 			}, "EVALSHA")
@@ -151,6 +158,9 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Redis-Call", sanitizedCmd.Command)
 	w.Header().Set("X-Proxy-Cluster-Mode", string(h.redisPool.Mode()))
 	w.Header().Set("X-Proxy-Retries", strconv.Itoa(result.Retries))
+	if result.DatabaseCollapsed {
+		w.Header().Set("X-Proxy-Database-Collapsed", "true")
+	}
 	if result.Slot >= 0 {
 		w.Header().Set("X-Proxy-Slot", strconv.Itoa(result.Slot))
 	}
@@ -163,32 +173,32 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(result.Status)
 
 	_ = json.NewEncoder(w).Encode(responseData)
-	log.Printf("audit request_id=%q credential_id=%q command=%q status=%d retries=%d slot=%d duration=%s",
-		requestID(r), h.auth.Identity(r), strings.ToUpper(sanitizedCmd.Command), result.Status,
-		result.Retries, result.Slot, time.Since(started))
+	log.Printf("audit request_id=%q credential_id=%q command=%q db=%d db_collapsed=%t status=%d retries=%d slot=%d duration=%s",
+		requestID(r), h.auth.Identity(r), strings.ToUpper(sanitizedCmd.Command), sanitizedCmd.DBNumber,
+		result.DatabaseCollapsed, result.Status, result.Retries, result.Slot, time.Since(started))
 }
 
 // handleEvalsha handles EVALSHA commands with script loading
-func (h *Handler) handleEvalsha(ctx context.Context, cmd *SanitizedCommand) (interface{}, error) {
+func (h *Handler) handleEvalsha(ctx context.Context, cmd *SanitizedCommand) (interface{}, bool, error) {
 	if len(cmd.Args) < 1 {
-		return nil, fmt.Errorf("EVALSHA requires at least script hash argument")
+		return nil, false, fmt.Errorf("EVALSHA requires at least script hash argument")
 	}
 
 	scriptHash := cmd.Args[0].(string)
 	args := cmd.Args[1:]
 
 	// Try to execute local script first
-	result, err := scripts.ExecuteScript(ctx, h.redisPool, scriptHash, cmd.DBNumber, args)
+	result, collapsed, err := scripts.ExecuteScript(ctx, h.redisPool, scriptHash, cmd.DBNumber, args)
 	if err == nil {
-		return result, nil
+		return result, collapsed, nil
 	}
 
 	// If script not found, fall through to regular Redis handling
 	if strings.Contains(err.Error(), "not found") {
-		return nil, fmt.Errorf("script %s not found", scriptHash)
+		return nil, false, fmt.Errorf("script %s not found", scriptHash)
 	}
 
-	return nil, err
+	return nil, collapsed, err
 }
 
 // handlePipeline handles pipeline commands
@@ -212,6 +222,9 @@ func (h *Handler) handlePipeline(ctx context.Context, w http.ResponseWriter, cmd
 
 	// Execute pipeline
 	result := h.redisPool.ExecutePipeline(ctx, cmd.DBNumber, redisCommands)
+	if result.DatabaseCollapsed {
+		w.Header().Set("X-Proxy-Database-Collapsed", "true")
+	}
 
 	if !result.Success {
 		h.writeErrorResponse(w, result.Error, result.Status, "PIPELINE")
@@ -238,6 +251,9 @@ func (h *Handler) handleTransaction(ctx context.Context, w http.ResponseWriter, 
 		return
 	}
 	result := h.redisPool.ExecuteTransaction(ctx, cmd.DBNumber, request)
+	if result.DatabaseCollapsed {
+		w.Header().Set("X-Proxy-Database-Collapsed", "true")
+	}
 	if !result.Success {
 		h.writeErrorResponse(w, result.Error, result.Status, "TRANSACTION")
 		return

@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -50,14 +51,15 @@ type ConnectionPool struct {
 	stop          chan struct{}
 	wg            sync.WaitGroup
 
-	rideThrough    time.Duration
-	requestTimeout time.Duration
-	maxPipeline    int
-	maxInFlight    int
-	inflight       chan struct{}
-	queue          chan struct{}
-	queueTimeout   time.Duration
-	stateFile      string
+	rideThrough       time.Duration
+	requestTimeout    time.Duration
+	maxPipeline       int
+	maxInFlight       int
+	inflight          chan struct{}
+	queue             chan struct{}
+	queueTimeout      time.Duration
+	stateFile         string
+	collapseDatabases bool
 }
 
 // NewConnectionPool creates and validates a process-lifetime backend.
@@ -69,21 +71,27 @@ func NewConnectionPool() (*ConnectionPool, error) {
 		return nil, fmt.Errorf("invalid REDIS_MODE %q", mode)
 	}
 
+	collapseDatabases, err := envBool("CLUSTER_COLLAPSE_DATABASES", true)
+	if err != nil {
+		return nil, err
+	}
+
 	p := &ConnectionPool{
-		mode:           mode,
-		password:       os.Getenv("REDIS_PASSWORD"),
-		standalone:     make(map[int]*redis.Client),
-		nodeClients:    make(map[string]*redis.Client),
-		knownMasters:   make(map[string]struct{}),
-		breakers:       make(map[string]*nodeBreaker),
-		scriptBodies:   make(map[string]string),
-		stop:           make(chan struct{}),
-		rideThrough:    envDuration("RIDE_THROUGH_SECONDS", 90*time.Second),
-		requestTimeout: envDuration("REDIS_REQUEST_TIMEOUT_SECONDS", 45*time.Second),
-		maxPipeline:    envInt("MAX_PIPELINE_COMMANDS", 1000),
-		maxInFlight:    envInt("MAX_INFLIGHT", 1024),
-		queueTimeout:   time.Duration(envInt("BACKPRESSURE_QUEUE_TIMEOUT_MS", 250)) * time.Millisecond,
-		stateFile:      env("REDIS_TOPOLOGY_CACHE", ""),
+		mode:              mode,
+		password:          os.Getenv("REDIS_PASSWORD"),
+		standalone:        make(map[int]*redis.Client),
+		nodeClients:       make(map[string]*redis.Client),
+		knownMasters:      make(map[string]struct{}),
+		breakers:          make(map[string]*nodeBreaker),
+		scriptBodies:      make(map[string]string),
+		stop:              make(chan struct{}),
+		rideThrough:       envDuration("RIDE_THROUGH_SECONDS", 90*time.Second),
+		requestTimeout:    envDuration("REDIS_REQUEST_TIMEOUT_SECONDS", 45*time.Second),
+		maxPipeline:       envInt("MAX_PIPELINE_COMMANDS", 1000),
+		maxInFlight:       envInt("MAX_INFLIGHT", 1024),
+		queueTimeout:      time.Duration(envInt("BACKPRESSURE_QUEUE_TIMEOUT_MS", 250)) * time.Millisecond,
+		stateFile:         env("REDIS_TOPOLOGY_CACHE", ""),
+		collapseDatabases: collapseDatabases,
 	}
 	p.inflight = make(chan struct{}, p.maxInFlight)
 	p.queue = make(chan struct{}, envInt("MAX_QUEUE", 256))
@@ -524,6 +532,35 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	return value
+}
+
+func envBool(key string, fallback bool) (bool, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean: %w", key, err)
+	}
+	return parsed, nil
+}
+
+func (p *ConnectionPool) resolveDatabase(db int) (int, bool, *CommandResult) {
+	if !p.IsCluster() || db == 0 {
+		return db, false, nil
+	}
+	if p.collapseDatabases {
+		return 0, true, nil
+	}
+	return db, false, failure(
+		"Dragonfly cluster mode supports database 0 only; set CLUSTER_COLLAPSE_DATABASES=true to map non-zero databases to database 0",
+		http.StatusBadRequest,
+	)
+}
+
+func (p *ConnectionPool) CollapseDatabases() bool {
+	return p.IsCluster() && p.collapseDatabases
 }
 
 func envDuration(key string, fallback time.Duration) time.Duration {

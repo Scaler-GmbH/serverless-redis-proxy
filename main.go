@@ -65,6 +65,9 @@ func main() {
 		log.Fatal("Failed to initialize Redis pool:", err)
 	}
 	defer redisPool.Close()
+	if redisPool.CollapseDatabases() {
+		log.Println("Dragonfly cluster database collapse is enabled; all database paths share database 0")
+	}
 
 	// Initialize authentication middleware
 	authMiddleware := auth.NewBasicAuthMiddleware(basicAuthPassword)

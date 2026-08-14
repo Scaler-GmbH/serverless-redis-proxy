@@ -7,7 +7,7 @@ This is a Go implementation of a serverless redis proxy server, providing an HTT
 - **HTTP Interface to Redis**: Provides a REST-like HTTP interface to Redis
 - **Webdis Compatibility**: Compatible with Webdis HTTP Redis interface
 - **Dragonfly Cluster Support**: Transparent HTTP access to a multi-master Dragonfly cluster
-- **Standalone/Emulated Compatibility**: Logical database selection remains available outside real cluster mode
+- **Database Compatibility**: Standalone/emulated modes preserve logical databases; cluster mode can collapse legacy database paths onto database 0
 - **Pipeline Commands**: Support for Redis pipeline operations
 - **Atomic Transactions**: Same-slot `WATCH`/`MULTI`/`EXEC` in one HTTP request
 - **Transparent Fan-out**: Cross-slot `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`, and `TOUCH`
@@ -36,7 +36,12 @@ BASIC_AUTH_CREDENTIALS=app:replace-me \
 
 Important semantics:
 
-- Real cluster mode supports database `0` only. Non-zero database paths return HTTP 400.
+- Real cluster mode has one keyspace. By default, every database path is accepted and
+  mapped to database `0` for legacy-client compatibility. There is no logical separation:
+  `/0/SET/key/a` and `/7/SET/key/b` address the same key. Collapsed requests include
+  `X-Proxy-Database-Collapsed: true`, and `SELECT <db>` is accepted as a no-op. Set
+  `CLUSTER_COLLAPSE_DATABASES=false` to reject non-zero database paths with HTTP 400
+  and reject `SELECT` instead.
 - Cross-slot fan-out is transparent but non-atomic. Commands whose correctness depends
   on atomicity (`MSETNX`, `RENAME`, `COPY`, `SMOVE`, store-style set/zset operations)
   remain same-slot only.
@@ -75,6 +80,8 @@ silently weaken Dragonfly transaction atomicity are rejected before dispatch.
 - `REDIS_MODE`: `cluster`, `emulated`, or `standalone` (default).
 - `REDIS_SEEDS`: comma-separated cluster bootstrap addresses.
 - `REDIS_TOPOLOGY_CACHE`: writable last-good seed cache.
+- `CLUSTER_COLLAPSE_DATABASES`: map non-zero database paths to database `0` in cluster
+  mode (default `true`); set to `false` for strict HTTP 400 rejection.
 - `REDIS_PASSWORD`: Dragonfly password.
 - `REDIS_TLS`, `REDIS_TLS_SERVER_NAME`, `REDIS_TLS_CA_FILE`,
   `REDIS_TLS_CERT_FILE`, `REDIS_TLS_KEY_FILE`: optional backend TLS/mTLS.

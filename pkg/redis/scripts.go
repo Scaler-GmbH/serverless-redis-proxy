@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 
+	"serverless-redis-proxy/pkg/telemetry"
+
 	goredis "github.com/redis/go-redis/v9"
 )
 
@@ -62,6 +64,19 @@ func (p *ConnectionPool) preloadScripts(ctx context.Context) {
 // ExecuteRegisteredScript runs only operator-provisioned scripts. Arbitrary EVAL
 // is forbidden because Dragonfly allows Lua to forge MOVED error replies.
 func (p *ConnectionPool) ExecuteRegisteredScript(ctx context.Context, db int, args []interface{}) *CommandResult {
+	effectiveDB, collapsed, rejection := p.resolveDatabase(db)
+	if rejection != nil {
+		return rejection
+	}
+	result := p.executeRegisteredScript(ctx, effectiveDB, args)
+	result.DatabaseCollapsed = collapsed
+	if collapsed {
+		telemetry.TrackDatabaseCollapse("evalsha")
+	}
+	return result
+}
+
+func (p *ConnectionPool) executeRegisteredScript(ctx context.Context, db int, args []interface{}) *CommandResult {
 	if len(args) < 3 {
 		return failure("EVALSHA requires sha, numkeys, and at least one key", http.StatusBadRequest)
 	}

@@ -22,16 +22,17 @@ import (
 )
 
 var (
-	tracer                trace.Tracer
-	meter                 metric.Meter
-	requestCounter        metric.Int64Counter
-	commandCounter        metric.Int64Counter
-	errorCounter          metric.Int64Counter
-	retryCounter          metric.Int64Counter
-	topologyCounter       metric.Int64Counter
-	unknownOutcomeCounter metric.Int64Counter
-	fanoutHistogram       metric.Int64Histogram
-	masterProbeCounter    metric.Int64Counter
+	tracer                  trace.Tracer
+	meter                   metric.Meter
+	requestCounter          metric.Int64Counter
+	commandCounter          metric.Int64Counter
+	errorCounter            metric.Int64Counter
+	retryCounter            metric.Int64Counter
+	topologyCounter         metric.Int64Counter
+	unknownOutcomeCounter   metric.Int64Counter
+	databaseCollapseCounter metric.Int64Counter
+	fanoutHistogram         metric.Int64Histogram
+	masterProbeCounter      metric.Int64Counter
 )
 
 // Init initializes OpenTelemetry
@@ -191,6 +192,8 @@ func setupMetricInstruments() {
 		metric.WithDescription("Dragonfly topology reloads"))
 	unknownOutcomeCounter, _ = meter.Int64Counter("serverless_redis_proxy_unknown_outcomes_total",
 		metric.WithDescription("Non-idempotent writes with unknown outcome"))
+	databaseCollapseCounter, _ = meter.Int64Counter("serverless_redis_proxy_database_collapses_total",
+		metric.WithDescription("Requests whose non-zero database was mapped to database 0"))
 	fanoutHistogram, _ = meter.Int64Histogram("serverless_redis_proxy_fanout_width",
 		metric.WithDescription("Number of slots contacted by a fan-out command"))
 	masterProbeCounter, _ = meter.Int64Counter("serverless_redis_proxy_master_probes_total",
@@ -222,6 +225,13 @@ func TrackTopologyReload(success bool) {
 func TrackUnknownOutcome(command string) {
 	if unknownOutcomeCounter != nil {
 		unknownOutcomeCounter.Add(context.Background(), 1,
+			metric.WithAttributes(attribute.String("command", strings.ToLower(command))))
+	}
+}
+
+func TrackDatabaseCollapse(command string) {
+	if databaseCollapseCounter != nil {
+		databaseCollapseCounter.Add(context.Background(), 1,
 			metric.WithAttributes(attribute.String("command", strings.ToLower(command))))
 	}
 }

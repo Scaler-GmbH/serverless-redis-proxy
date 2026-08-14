@@ -21,13 +21,14 @@ import (
 )
 
 type CommandResult struct {
-	Success bool        `json:"success"`
-	Result  interface{} `json:"result"`
-	Error   string      `json:"error,omitempty"`
-	Status  int         `json:"status"`
-	Retries int         `json:"-"`
-	Slot    int         `json:"-"`
-	Outcome string      `json:"-"`
+	Success           bool        `json:"success"`
+	Result            interface{} `json:"result"`
+	Error             string      `json:"error,omitempty"`
+	Status            int         `json:"status"`
+	Retries           int         `json:"-"`
+	Slot              int         `json:"-"`
+	Outcome           string      `json:"-"`
+	DatabaseCollapsed bool        `json:"-"`
 }
 
 type PipelineCommand struct {
@@ -52,18 +53,41 @@ func atLeastOnce(ctx context.Context) bool {
 }
 
 func (p *ConnectionPool) ExecuteCommand(ctx context.Context, command string, dbNumber int, args ...interface{}) *CommandResult {
+	effectiveDB, collapsed, rejection := p.resolveDatabase(dbNumber)
+	if rejection != nil {
+		return rejection
+	}
+	result := p.executeCommand(ctx, command, effectiveDB, args...)
+	result.DatabaseCollapsed = collapsed
+	if collapsed {
+		telemetry.TrackDatabaseCollapse(command)
+	}
+	return result
+}
+
+func (p *ConnectionPool) executeCommand(ctx context.Context, command string, dbNumber int, args ...interface{}) *CommandResult {
 	if !IsCommandAllowed(command, args) {
 		return failure("Command not allowed.", http.StatusForbidden)
-	}
-	if p.IsCluster() && dbNumber != 0 {
-		return failure("Dragonfly cluster mode supports database 0 only", http.StatusBadRequest)
 	}
 	name := strings.ToLower(command)
 	if p.IsCluster() {
 		if name == "publish" {
 			return failure("Dragonfly cluster mode supports sharded SPUBLISH, not global PUBLISH", http.StatusForbidden)
 		}
-		if name == "select" || name == "readwrite" {
+		if name == "select" {
+			if !p.CollapseDatabases() {
+				return failure(command+" is not supported in Dragonfly cluster mode", http.StatusForbidden)
+			}
+			if len(args) != 1 {
+				return failure("SELECT requires exactly one database number", http.StatusBadRequest)
+			}
+			database, err := strconv.Atoi(fmt.Sprint(args[0]))
+			if err != nil || database < 0 {
+				return failure("SELECT requires a non-negative database number", http.StatusBadRequest)
+			}
+			return &CommandResult{Success: true, Result: map[string]interface{}{}, Status: http.StatusOK, Slot: -1}
+		}
+		if name == "readwrite" {
 			return failure(command+" is not supported in Dragonfly cluster mode", http.StatusForbidden)
 		}
 		switch name {
@@ -177,15 +201,25 @@ func parseMoved(err error) (int, string, error) {
 }
 
 func (p *ConnectionPool) ExecutePipeline(ctx context.Context, dbNumber int, commands []PipelineCommand) *CommandResult {
+	effectiveDB, collapsed, rejection := p.resolveDatabase(dbNumber)
+	if rejection != nil {
+		return rejection
+	}
+	result := p.executePipeline(ctx, effectiveDB, commands)
+	result.DatabaseCollapsed = collapsed
+	if collapsed {
+		telemetry.TrackDatabaseCollapse("pipeline")
+	}
+	return result
+}
+
+func (p *ConnectionPool) executePipeline(ctx context.Context, dbNumber int, commands []PipelineCommand) *CommandResult {
 	if len(commands) > p.maxPipeline {
 		return failure(fmt.Sprintf("pipeline exceeds MAX_PIPELINE_COMMANDS (%d)", p.maxPipeline), http.StatusRequestEntityTooLarge)
 	}
-	if p.IsCluster() && dbNumber != 0 {
-		return failure("Dragonfly cluster mode supports database 0 only", http.StatusBadRequest)
-	}
 	results := make([]interface{}, len(commands))
 	for index, command := range commands {
-		result := p.ExecuteCommand(ctx, command.Command, dbNumber, command.Args...)
+		result := p.executeCommand(ctx, command.Command, dbNumber, command.Args...)
 		if result.Success {
 			results[index] = map[string]interface{}{"result": result.Result}
 		} else {
@@ -196,11 +230,21 @@ func (p *ConnectionPool) ExecutePipeline(ctx context.Context, dbNumber int, comm
 }
 
 func (p *ConnectionPool) ExecuteTransaction(ctx context.Context, dbNumber int, request TransactionRequest) *CommandResult {
+	effectiveDB, collapsed, rejection := p.resolveDatabase(dbNumber)
+	if rejection != nil {
+		return rejection
+	}
+	result := p.executeTransaction(ctx, effectiveDB, request)
+	result.DatabaseCollapsed = collapsed
+	if collapsed {
+		telemetry.TrackDatabaseCollapse("transaction")
+	}
+	return result
+}
+
+func (p *ConnectionPool) executeTransaction(ctx context.Context, dbNumber int, request TransactionRequest) *CommandResult {
 	if !p.IsCluster() {
 		return p.executeStandaloneTransaction(ctx, dbNumber, request)
-	}
-	if dbNumber != 0 {
-		return failure("Dragonfly cluster mode supports database 0 only", http.StatusBadRequest)
 	}
 	if len(request.Commands) == 0 {
 		return failure("transaction requires at least one command", http.StatusBadRequest)

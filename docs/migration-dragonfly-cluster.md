@@ -17,7 +17,12 @@ The proprietary control plane is not a runtime dependency. Dragonfly's
 
 ## Client-visible changes
 
-1. Database paths other than `/0/` return HTTP 400 in real cluster mode.
+1. Real cluster mode has one keyspace. By default, database paths other than `/0/`
+   are accepted but map to database 0 and return
+   `X-Proxy-Database-Collapsed: true`. Callers that relied on logical database
+   separation must prefix keys to prevent collisions or set
+   `CLUSTER_COLLAPSE_DATABASES=false` to keep rejecting non-zero paths with HTTP 400.
+   While collapse is enabled, explicit `SELECT <db>` commands succeed as no-ops.
 2. `PING` no longer bypasses authentication. Use `/healthz` and `/readyz` for probes.
 3. Backend failover conditions now use HTTP 503/504 rather than HTTP 400.
 4. `X-Proxy-Retries`, `X-Proxy-Slot`, and `X-Proxy-Outcome` expose routing outcomes.
