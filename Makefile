@@ -229,6 +229,38 @@ docker-rebuild: ## Rebuild and restart all services
 	docker-compose -f $(DOCKER_COMPOSE_FILE) up -d
 	@echo "Rebuild and restart complete"
 
+.PHONY: cluster-up
+cluster-up: ## Start a three-master Dragonfly cluster and proxy
+	docker compose -f docker-compose.cluster.yml up -d --build
+
+.PHONY: cluster-down
+cluster-down: ## Stop the Dragonfly cluster test harness
+	docker compose -f docker-compose.cluster.yml down --volumes --remove-orphans
+
+.PHONY: cluster-test
+cluster-test: ## Run cluster conformance smoke tests
+	./scripts/cluster-smoke-test.sh
+
+.PHONY: emulated-up
+emulated-up: ## Start Dragonfly emulated mode and a proxy
+	docker compose -f docker-compose.emulated.yml up -d --build
+
+.PHONY: emulated-test
+emulated-test: ## Run Dragonfly emulated-mode compatibility tests
+	./scripts/emulated-smoke-test.sh
+
+.PHONY: emulated-down
+emulated-down: ## Stop the Dragonfly emulated-mode harness
+	docker compose -f docker-compose.emulated.yml down --volumes --remove-orphans
+
+.PHONY: proxy-rto
+proxy-rto: ## Measure client-visible RTO through the HTTP proxy
+	go run ./cmd/proxy-rto -url "$${PROXY_URL:-http://localhost:1338}" -auth "$${PROXY_AUTH:-test:}" -duration "$${DURATION:-60s}" -ops "$${OPS:-100}" -budget "$${BUDGET:-0s}"
+
+.PHONY: barestack-chaos-gate
+barestack-chaos-gate: ## Run a Barestack chaos scenario while measuring proxy client RTO
+	SCENARIO="$(SCENARIO)" ./scripts/barestack-chaos-gate.sh
+
 # Security scan (requires gosec: go install github.com/securego/gosec/v2/cmd/gosec@latest)
 .PHONY: security
 security: ## Run security scan with gosec

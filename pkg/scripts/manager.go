@@ -20,11 +20,16 @@ func RegisterScript(hash string, fn ScriptFunction) {
 }
 
 // ExecuteScript executes a script by its hash
-func ExecuteScript(ctx context.Context, pool *redis.ConnectionPool, scriptHash string, dbNumber int, args []interface{}) (interface{}, error) {
+func ExecuteScript(ctx context.Context, pool *redis.ConnectionPool, scriptHash string, dbNumber int, args []interface{}) (interface{}, bool, error) {
 	if fn, exists := scriptRegistry[scriptHash]; exists {
-		return fn(ctx, pool, dbNumber, args)
+		collapsed := pool.CollapseDatabases() && dbNumber != 0
+		if collapsed {
+			dbNumber = 0
+		}
+		result, err := fn(ctx, pool, dbNumber, args)
+		return result, collapsed, err
 	}
-	return nil, fmt.Errorf("script %s not found", scriptHash)
+	return nil, false, fmt.Errorf("script %s not found", scriptHash)
 }
 
 // Helper function to convert args to strings

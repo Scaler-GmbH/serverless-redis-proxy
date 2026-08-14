@@ -18,7 +18,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24.3"
+          go-version: "1.26.6"
 
       - name: Run tests
         run: go test -json ./... > test-results.json
@@ -30,3 +30,45 @@ jobs:
           name: Test Results
           path: test-results.json
           reporter: golang-json
+
+  dragonfly-cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start real Dragonfly cluster
+        run: make cluster-up
+
+      - name: Run cluster conformance smoke tests
+        run: make cluster-test
+
+      - name: Capture cluster logs
+        if: always()
+        run: docker compose -f docker-compose.cluster.yml logs --no-color
+
+      - name: Stop cluster
+        if: always()
+        run: make cluster-down
+
+  dragonfly-emulated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start Dragonfly emulated mode
+        run: make emulated-up
+
+      - name: Run emulated compatibility tests
+        run: make emulated-test
+
+      - name: Capture emulated logs
+        if: always()
+        run: docker compose -f docker-compose.emulated.yml logs --no-color
+
+      - name: Stop emulated mode
+        if: always()
+        run: make emulated-down

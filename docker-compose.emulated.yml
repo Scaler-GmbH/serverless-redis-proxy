@@ -1,0 +1,32 @@
+name: redis-proxy-emulated
+
+services:
+  dragonfly-emulated:
+    image: docker.dragonflydb.io/dragonflydb/dragonfly:latest
+    command: [--cluster_mode=emulated, --bind=0.0.0.0]
+    networks:
+      - emulated
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -h localhost PING | grep -q PONG"]
+      interval: 2s
+      timeout: 1s
+      retries: 20
+
+  emulated-proxy:
+    build: .
+    depends_on:
+      dragonfly-emulated:
+        condition: service_healthy
+    environment:
+      REDIS_MODE: emulated
+      REDIS_HOST: dragonfly-emulated
+      REDIS_PORT: 6379
+      BASIC_AUTH: test
+      OTEL_ENABLE: "false"
+    ports:
+      - "1339:1337"
+    networks:
+      - emulated
+
+networks:
+  emulated:

@@ -1,5 +1,5 @@
 # Build stage
-FROM golang:1.23-alpine AS builder
+FROM golang:1.26.6-alpine AS builder
 
 # Install git and ca-certificates (needed for fetching dependencies)
 RUN apk add --no-cache git ca-certificates
@@ -45,7 +45,7 @@ EXPOSE 1337
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD wget --no-verbose --tries=1 --spider http://localhost:1337/PING || exit 1
+    CMD wget --no-verbose --tries=1 --spider http://localhost:1337/readyz || exit 1
 
 # Run the application
 CMD ["./serverless-redis-proxy"] 

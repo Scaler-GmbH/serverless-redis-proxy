@@ -298,13 +298,12 @@ func TestRedisHashAndScriptCommands(t *testing.T) {
 
 	t.Run("EVALSHA with invalid SHA returns error", func(t *testing.T) {
 		recorder := fixture.makeAuthRequest("GET", "/EVALSHA/invalidsha123/1/testkey/testarg", nil, "")
-		assert.Equal(t, http.StatusBadRequest, recorder.Code)
+		assert.Equal(t, http.StatusForbidden, recorder.Code)
 		assert.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
 
 		response := parseJSONResponse(t, recorder)
 		assert.Contains(t, response, "error")
-		// When local script not found, it falls through to Redis which returns NOSCRIPT error
-		assert.Contains(t, response["error"].(string), "NOSCRIPT")
+		assert.Contains(t, response["error"].(string), "not registered")
 	})
 }
 

@@ -52,7 +52,13 @@ func SanitizeCommand(cmd string, payload interface{}) (*SanitizedCommand, error)
 
 	command := cmdArray[1]
 	args := make([]interface{}, len(cmdArray)-2)
+	if len(args) > 1024 {
+		return nil, fmt.Errorf("too many command arguments")
+	}
 	for i, arg := range cmdArray[2:] {
+		if len(arg) > 16<<20 {
+			return nil, fmt.Errorf("command argument exceeds 16 MiB")
+		}
 		args[i] = arg
 	}
 
@@ -61,6 +67,9 @@ func SanitizeCommand(cmd string, payload interface{}) (*SanitizedCommand, error)
 		if err := validatePipelinePayload(payload); err != nil {
 			return nil, err
 		}
+	}
+	if strings.EqualFold(command, "transaction") && payload == nil {
+		return nil, fmt.Errorf("transaction payload cannot be nil")
 	}
 
 	return &SanitizedCommand{
