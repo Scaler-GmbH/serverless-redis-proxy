@@ -2,238 +2,758 @@ package redis
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
-	"github.com/redis/go-redis/v9"
+	"serverless-redis-proxy/pkg/telemetry"
+
+	goredis "github.com/redis/go-redis/v9"
 )
 
-// CommandResult represents the result of a Redis command execution
 type CommandResult struct {
 	Success bool        `json:"success"`
 	Result  interface{} `json:"result"`
 	Error   string      `json:"error,omitempty"`
 	Status  int         `json:"status"`
+	Retries int         `json:"-"`
+	Slot    int         `json:"-"`
+	Outcome string      `json:"-"`
 }
 
-// PipelineCommand represents a single command in a pipeline
 type PipelineCommand struct {
 	Command string        `json:"command"`
 	Args    []interface{} `json:"args"`
 }
 
-// ExecuteCommand executes a Redis command
+type TransactionRequest struct {
+	Watch    []string          `json:"watch,omitempty"`
+	Commands []PipelineCommand `json:"commands"`
+}
+
+type retryPolicyKey struct{}
+
+func WithAtLeastOnce(ctx context.Context) context.Context {
+	return context.WithValue(ctx, retryPolicyKey{}, true)
+}
+
+func atLeastOnce(ctx context.Context) bool {
+	value, _ := ctx.Value(retryPolicyKey{}).(bool)
+	return value
+}
+
 func (p *ConnectionPool) ExecuteCommand(ctx context.Context, command string, dbNumber int, args ...interface{}) *CommandResult {
-	// Check if command is banned
-	if IsCommandBanned(command) {
-		return &CommandResult{
-			Success: false,
-			Error:   "Command not allowed.",
-			Status:  403,
+	if !IsCommandAllowed(command, args) {
+		return failure("Command not allowed.", http.StatusForbidden)
+	}
+	if p.IsCluster() && dbNumber != 0 {
+		return failure("Dragonfly cluster mode supports database 0 only", http.StatusBadRequest)
+	}
+	name := strings.ToLower(command)
+	if p.IsCluster() {
+		if name == "publish" {
+			return failure("Dragonfly cluster mode supports sharded SPUBLISH, not global PUBLISH", http.StatusForbidden)
+		}
+		if name == "select" || name == "readwrite" {
+			return failure(command+" is not supported in Dragonfly cluster mode", http.StatusForbidden)
+		}
+		switch name {
+		case "mget", "mset", "del", "unlink", "exists", "touch":
+			return p.executeFanout(ctx, name, args)
+		case "scan":
+			return p.executeClusterScan(ctx, args)
+		case "dbsize":
+			return p.executeOnMasters(ctx, "dbsize", args, reduceSum)
+		case "info":
+			return p.executeOnMasters(ctx, "info", args, reduceInfo)
+		case "randomkey":
+			return p.executeClusterRandomKey(ctx)
+		case "script":
+			return failure("SCRIPT is operator-managed; use registered EVALSHA scripts", http.StatusForbidden)
 		}
 	}
+	return p.executeOne(ctx, command, dbNumber, args...)
+}
 
-	// Get client (go-redis handles connection pooling internally)
-	client := p.GetClient(dbNumber)
-	defer client.Close() // Close client after use since we're not caching
+func (p *ConnectionPool) executeOne(ctx context.Context, command string, dbNumber int, args ...interface{}) *CommandResult {
+	cmdArgs := append([]interface{}{command}, args...)
+	slot := commandSlot(command, args)
+	deadline := time.Now().Add(p.rideThrough)
+	idempotent := IsIdempotent(command)
+	retries := 0
+	directAddr := ""
 
-	// Execute the command
-	cmd := redis.NewCmd(ctx, append([]interface{}{command}, args...)...)
-	if err := client.Process(ctx, cmd); err != nil {
-		return &CommandResult{
-			Success: false,
-			Error:   formatError(err),
-			Status:  400,
+	for {
+		var cmd *goredis.Cmd
+		err := telemetry.WithRedisAttempt(ctx, command, slot, retries, func(attemptCtx context.Context) error {
+			cmd = goredis.NewCmd(attemptCtx, cmdArgs...)
+			if directAddr != "" {
+				return p.directNodeClient(directAddr).Process(attemptCtx, cmd)
+			}
+			if p.cluster != nil {
+				return p.cluster.Process(attemptCtx, cmd)
+			}
+			return p.GetClient(dbNumber).Process(attemptCtx, cmd)
+		})
+		if err == nil {
+			value := cmd.Val()
+			if value == "OK" {
+				value = map[string]interface{}{}
+			}
+			return &CommandResult{Success: true, Result: value, Status: http.StatusOK, Retries: retries, Slot: slot}
 		}
-	}
-
-	result := cmd.Val()
-	if err := cmd.Err(); err != nil {
-		return &CommandResult{
-			Success: false,
-			Error:   formatError(err),
-			Status:  400,
+		if errors.Is(err, goredis.Nil) {
+			return &CommandResult{Success: true, Result: nil, Status: http.StatusOK, Retries: retries, Slot: slot}
 		}
-	}
+		if !p.IsCluster() {
+			result := failure(formatError(err), statusForError(err))
+			result.Slot = slot
+			return result
+		}
 
-	// Handle "OK" responses
-	if result == "OK" {
-		result = map[string]interface{}{}
-	}
-
-	return &CommandResult{
-		Success: true,
-		Result:  result,
-		Status:  200,
+		class := classifyError(err)
+		if class == errorFatal || time.Now().After(deadline) || ctx.Err() != nil {
+			result := failure(formatError(err), statusForError(err))
+			result.Retries, result.Slot = retries, slot
+			return result
+		}
+		if class == errorUnknown && !idempotent && !atLeastOnce(ctx) {
+			telemetry.TrackUnknownOutcome(command)
+			result := failure("backend outcome is unknown; non-idempotent command was not retried", http.StatusGatewayTimeout)
+			result.Retries, result.Slot, result.Outcome = retries, slot, "unknown"
+			return result
+		}
+		retries++
+		telemetry.TrackRetry(command, errorClassName(class))
+		if p.cluster != nil && (class == errorRedirect || class == errorRoleChanged || class == errorLoading) {
+			refreshErr := p.RefreshTopology(ctx)
+			if class == errorRedirect {
+				movedSlot, addr, parseErr := parseMoved(err)
+				if parseErr != nil {
+					return failure(parseErr.Error(), http.StatusBadGateway)
+				}
+				if refreshErr != nil || !p.KnownMaster(addr) || p.SlotOwner(movedSlot) != addr {
+					telemetry.TrackError("untrusted_moved")
+					return failure("refusing MOVED target not present in authoritative Dragonfly topology", http.StatusBadGateway)
+				}
+				directAddr = addr
+			} else {
+				directAddr = ""
+			}
+		}
+		if class != errorRedirect {
+			delay := time.Duration(min(1000, 25*(1<<min(retries, 5)))) * time.Millisecond
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return failure(ctx.Err().Error(), http.StatusGatewayTimeout)
+			}
+		}
 	}
 }
 
-// ExecutePipeline executes multiple Redis commands in a pipeline
+func parseMoved(err error) (int, string, error) {
+	parts := strings.Fields(err.Error())
+	if len(parts) != 3 || parts[0] != "MOVED" {
+		return -1, "", fmt.Errorf("invalid Dragonfly MOVED reply")
+	}
+	slot, parseErr := strconv.Atoi(parts[1])
+	if parseErr != nil || slot < 0 || slot >= slotCount {
+		return -1, "", fmt.Errorf("invalid Dragonfly MOVED slot")
+	}
+	if parts[2] == "" {
+		return -1, "", fmt.Errorf("invalid Dragonfly MOVED target")
+	}
+	return slot, parts[2], nil
+}
+
 func (p *ConnectionPool) ExecutePipeline(ctx context.Context, dbNumber int, commands []PipelineCommand) *CommandResult {
-	// Get client (go-redis handles connection pooling internally)
-	client := p.GetClient(dbNumber)
-	defer client.Close() // Close client after use since we're not caching
-
-	// Check for banned commands
-	for _, pipeCmd := range commands {
-		if IsCommandBanned(pipeCmd.Command) {
-			return &CommandResult{
-				Success: false,
-				Error:   fmt.Sprintf("Command %s not allowed.", pipeCmd.Command),
-				Status:  403,
-			}
-		}
+	if len(commands) > p.maxPipeline {
+		return failure(fmt.Sprintf("pipeline exceeds MAX_PIPELINE_COMMANDS (%d)", p.maxPipeline), http.StatusRequestEntityTooLarge)
 	}
-
-	// Create pipeline
-	pipe := client.Pipeline()
-	cmds := make([]redis.Cmder, len(commands))
-
-	for i, pipeCmd := range commands {
-		cmdArgs := append([]interface{}{pipeCmd.Command}, pipeCmd.Args...)
-		cmds[i] = redis.NewCmd(ctx, cmdArgs...)
-		pipe.Process(ctx, cmds[i])
+	if p.IsCluster() && dbNumber != 0 {
+		return failure("Dragonfly cluster mode supports database 0 only", http.StatusBadRequest)
 	}
-
-	// Execute pipeline
-	_, err := pipe.Exec(ctx)
-	if err != nil && err != redis.Nil {
-		return &CommandResult{
-			Success: false,
-			Error:   formatError(err),
-			Status:  400,
-		}
-	}
-
-	// Process results
-	results := make([]interface{}, len(cmds))
-	for i, cmd := range cmds {
-		val := cmd.(*redis.Cmd).Val()
-		err := cmd.Err()
-		if err != nil {
-			// Individual command error
-			results[i] = map[string]interface{}{
-				"error": formatError(err),
-			}
+	results := make([]interface{}, len(commands))
+	for index, command := range commands {
+		result := p.ExecuteCommand(ctx, command.Command, dbNumber, command.Args...)
+		if result.Success {
+			results[index] = map[string]interface{}{"result": result.Result}
 		} else {
-			// Handle "OK" responses
-			if val == "OK" {
-				val = map[string]interface{}{}
-			}
-			results[i] = map[string]interface{}{
-				"result": val,
-			}
+			results[index] = map[string]interface{}{"error": result.Error, "status": result.Status}
 		}
 	}
+	return &CommandResult{Success: true, Result: results, Status: http.StatusOK, Slot: -1}
+}
 
-	return &CommandResult{
-		Success: true,
-		Result:  results,
-		Status:  200,
+func (p *ConnectionPool) ExecuteTransaction(ctx context.Context, dbNumber int, request TransactionRequest) *CommandResult {
+	if !p.IsCluster() {
+		return p.executeStandaloneTransaction(ctx, dbNumber, request)
+	}
+	if dbNumber != 0 {
+		return failure("Dragonfly cluster mode supports database 0 only", http.StatusBadRequest)
+	}
+	if len(request.Commands) == 0 {
+		return failure("transaction requires at least one command", http.StatusBadRequest)
+	}
+	keys := append([]string(nil), request.Watch...)
+	for _, command := range request.Commands {
+		if !transactionCommandAllowed(command.Command) || !IsCommandAllowed(command.Command, command.Args) {
+			return failure(fmt.Sprintf("%s is not allowed in an atomic transaction", command.Command), http.StatusForbidden)
+		}
+		extracted, err := commandKeys(command.Command, command.Args)
+		if err != nil {
+			return failure(err.Error(), http.StatusBadRequest)
+		}
+		keys = append(keys, extracted...)
+	}
+	if _, err := uniqueSlot(keys); err != nil {
+		return failure(err.Error(), http.StatusBadRequest)
+	}
+	master, err := p.cluster.MasterForKey(ctx, keys[0])
+	if err != nil {
+		return failure(formatError(err), statusForError(err))
+	}
+	var commands []goredis.Cmder
+	err = master.Watch(ctx, func(tx *goredis.Tx) error {
+		var txErr error
+		commands, txErr = tx.TxPipelined(ctx, func(pipe goredis.Pipeliner) error {
+			for _, item := range request.Commands {
+				pipe.Process(ctx, goredis.NewCmd(ctx, append([]interface{}{item.Command}, item.Args...)...))
+			}
+			return nil
+		})
+		return txErr
+	}, request.Watch...)
+	if err != nil {
+		status := statusForError(err)
+		if errors.Is(err, goredis.TxFailedErr) {
+			status = http.StatusConflict
+		}
+		return failure(formatError(err), status)
+	}
+	result := make([]interface{}, len(commands))
+	for i, command := range commands {
+		if command.Err() != nil {
+			result[i] = map[string]interface{}{"error": formatError(command.Err())}
+		} else {
+			result[i] = map[string]interface{}{"result": command.(*goredis.Cmd).Val()}
+		}
+	}
+	return &CommandResult{Success: true, Result: result, Status: http.StatusOK, Slot: KeySlot(keys[0])}
+}
+
+func (p *ConnectionPool) executeStandaloneTransaction(ctx context.Context, db int, request TransactionRequest) *CommandResult {
+	client := p.GetClient(db)
+	var commands []goredis.Cmder
+	err := client.Watch(ctx, func(tx *goredis.Tx) error {
+		var txErr error
+		commands, txErr = tx.TxPipelined(ctx, func(pipe goredis.Pipeliner) error {
+			for _, item := range request.Commands {
+				pipe.Process(ctx, goredis.NewCmd(ctx, append([]interface{}{item.Command}, item.Args...)...))
+			}
+			return nil
+		})
+		return txErr
+	}, request.Watch...)
+	if err != nil {
+		return failure(formatError(err), statusForError(err))
+	}
+	values := make([]interface{}, len(commands))
+	for i, command := range commands {
+		values[i] = map[string]interface{}{"result": command.(*goredis.Cmd).Val()}
+	}
+	return &CommandResult{Success: true, Result: values, Status: http.StatusOK, Slot: -1}
+}
+
+func (p *ConnectionPool) executeFanout(ctx context.Context, command string, args []interface{}) *CommandResult {
+	if command == "mset" && len(args)%2 != 0 {
+		return failure("MSET requires key/value pairs", http.StatusBadRequest)
+	}
+	if len(args) == 0 {
+		return failure(command+" requires keys", http.StatusBadRequest)
+	}
+	type group struct {
+		args    []interface{}
+		indexes []int
+	}
+	groups := map[int]*group{}
+	step := 1
+	if command == "mset" {
+		step = 2
+	}
+	for i := 0; i < len(args); i += step {
+		key := fmt.Sprint(args[i])
+		slot := KeySlot(key)
+		entry := groups[slot]
+		if entry == nil {
+			entry = &group{}
+			groups[slot] = entry
+		}
+		entry.args = append(entry.args, args[i])
+		if step == 2 {
+			entry.args = append(entry.args, args[i+1])
+		}
+		entry.indexes = append(entry.indexes, i/step)
+	}
+	if len(groups) == 1 {
+		return p.executeOne(ctx, command, 0, args...)
+	}
+	telemetry.TrackFanout(command, len(groups))
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	results := make([]interface{}, len(args)/step)
+	total := int64(0)
+	var first *CommandResult
+	for _, item := range groups {
+		wg.Add(1)
+		go func(item *group) {
+			defer wg.Done()
+			result := p.executeOne(ctx, command, 0, item.args...)
+			mu.Lock()
+			defer mu.Unlock()
+			if !result.Success && first == nil {
+				first = result
+				return
+			}
+			if command == "mget" {
+				values, _ := result.Result.([]interface{})
+				for i, index := range item.indexes {
+					if i < len(values) {
+						results[index] = values[i]
+					}
+				}
+			} else if value, ok := asInt64(result.Result); ok {
+				total += value
+			}
+		}(item)
+	}
+	wg.Wait()
+	if first != nil {
+		return first
+	}
+	if command == "mget" {
+		return &CommandResult{Success: true, Result: results, Status: http.StatusOK, Slot: -1}
+	}
+	if command == "mset" {
+		return &CommandResult{Success: true, Result: map[string]interface{}{}, Status: http.StatusOK, Slot: -1}
+	}
+	return &CommandResult{Success: true, Result: total, Status: http.StatusOK, Slot: -1}
+}
+
+type scanCursor struct {
+	Generation uint64            `json:"g"`
+	Nodes      []string          `json:"n"`
+	Cursors    map[string]uint64 `json:"c"`
+	Index      int               `json:"i"`
+}
+
+func (p *ConnectionPool) executeClusterScan(ctx context.Context, args []interface{}) *CommandResult {
+	cursor := scanCursor{Generation: p.topologyGen.Load(), Cursors: map[string]uint64{}}
+	raw := "0"
+	if len(args) > 0 {
+		raw = fmt.Sprint(args[0])
+	}
+	if raw != "0" {
+		data, err := base64.RawURLEncoding.DecodeString(raw)
+		if err != nil || json.Unmarshal(data, &cursor) != nil {
+			return failure("invalid cluster SCAN cursor", http.StatusBadRequest)
+		}
+		if cursor.Generation != p.topologyGen.Load() {
+			return failure("cluster topology changed; restart SCAN with cursor 0", http.StatusConflict)
+		}
+	}
+	if len(cursor.Nodes) == 0 {
+		var nodes []string
+		err := p.cluster.ForEachMaster(ctx, func(ctx context.Context, client *goredis.Client) error {
+			nodes = append(nodes, client.Options().Addr)
+			return nil
+		})
+		if err != nil {
+			return failure(formatError(err), statusForError(err))
+		}
+		sort.Strings(nodes)
+		cursor.Nodes = nodes
+	}
+	options := scanOptions(args[1:])
+	var keys []string
+	for cursor.Index < len(cursor.Nodes) && len(keys) < options.count {
+		addr := cursor.Nodes[cursor.Index]
+		client, err := p.masterClient(addr)
+		if err != nil {
+			return failure(err.Error(), http.StatusServiceUnavailable)
+		}
+		var (
+			page    []string
+			next    uint64
+			scanErr error
+		)
+		if options.kind == "" {
+			page, next, scanErr = client.Scan(ctx, cursor.Cursors[addr], options.match, int64(options.count)).Result()
+		} else {
+			page, next, scanErr = client.ScanType(ctx, cursor.Cursors[addr], options.match, int64(options.count), options.kind).Result()
+		}
+		if scanErr != nil {
+			return failure(formatError(scanErr), statusForError(scanErr))
+		}
+		for _, key := range page {
+			if p.slotOwnedBy(ctx, key, addr) {
+				keys = append(keys, key)
+			}
+		}
+		cursor.Cursors[addr] = next
+		if next == 0 {
+			cursor.Index++
+		}
+		if len(keys) >= options.count || next != 0 {
+			break
+		}
+	}
+	nextCursor := "0"
+	if cursor.Index < len(cursor.Nodes) {
+		data, _ := json.Marshal(cursor)
+		nextCursor = base64.RawURLEncoding.EncodeToString(data)
+	}
+	return &CommandResult{Success: true, Result: []interface{}{nextCursor, keys}, Status: http.StatusOK, Slot: -1}
+}
+
+type parsedScanOptions struct {
+	match string
+	count int
+	kind  string
+}
+
+func scanOptions(args []interface{}) parsedScanOptions {
+	result := parsedScanOptions{match: "*", count: 10}
+	for i := 0; i+1 < len(args); i += 2 {
+		switch strings.ToLower(fmt.Sprint(args[i])) {
+		case "match":
+			result.match = fmt.Sprint(args[i+1])
+		case "count":
+			if value, err := strconv.Atoi(fmt.Sprint(args[i+1])); err == nil && value > 0 {
+				result.count = value
+			}
+		case "type":
+			result.kind = fmt.Sprint(args[i+1])
+		}
+	}
+	return result
+}
+
+func (p *ConnectionPool) slotOwnedBy(ctx context.Context, key, addr string) bool {
+	_ = ctx
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.slotOwners[KeySlot(key)] == addr
+}
+
+func (p *ConnectionPool) masterClient(addr string) (*goredis.Client, error) {
+	var found *goredis.Client
+	err := p.cluster.ForEachMaster(context.Background(), func(_ context.Context, client *goredis.Client) error {
+		if client.Options().Addr == addr {
+			found = client
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if found == nil {
+		return nil, fmt.Errorf("master %s is no longer present", addr)
+	}
+	return found, nil
+}
+
+type reducer func(map[string]interface{}) (interface{}, error)
+
+func (p *ConnectionPool) executeOnMasters(ctx context.Context, command string, args []interface{}, reduce reducer) *CommandResult {
+	values := map[string]interface{}{}
+	var mu sync.Mutex
+	err := p.cluster.ForEachMaster(ctx, func(ctx context.Context, client *goredis.Client) error {
+		cmd := goredis.NewCmd(ctx, append([]interface{}{command}, args...)...)
+		if err := client.Process(ctx, cmd); err != nil {
+			return err
+		}
+		mu.Lock()
+		values[client.Options().Addr] = cmd.Val()
+		mu.Unlock()
+		return nil
+	})
+	if err != nil {
+		return failure(formatError(err), statusForError(err))
+	}
+	value, err := reduce(values)
+	if err != nil {
+		return failure(err.Error(), http.StatusBadGateway)
+	}
+	return &CommandResult{Success: true, Result: value, Status: http.StatusOK, Slot: -1}
+}
+
+func reduceSum(values map[string]interface{}) (interface{}, error) {
+	var total int64
+	for _, value := range values {
+		number, ok := asInt64(value)
+		if !ok {
+			return nil, fmt.Errorf("unexpected numeric reply %T", value)
+		}
+		total += number
+	}
+	return total, nil
+}
+
+func reduceInfo(values map[string]interface{}) (interface{}, error) {
+	var result strings.Builder
+	addresses := make([]string, 0, len(values))
+	for addr := range values {
+		addresses = append(addresses, addr)
+	}
+	sort.Strings(addresses)
+	for _, addr := range addresses {
+		fmt.Fprintf(&result, "# Node %s\n%s\n", addr, fmt.Sprint(values[addr]))
+	}
+	return result.String(), nil
+}
+
+func (p *ConnectionPool) executeClusterRandomKey(ctx context.Context) *CommandResult {
+	var nodes []*goredis.Client
+	_ = p.cluster.ForEachMaster(ctx, func(_ context.Context, client *goredis.Client) error {
+		nodes = append(nodes, client)
+		return nil
+	})
+	for _, client := range nodes {
+		key, err := client.RandomKey(ctx).Result()
+		if err == nil && key != "" && p.slotOwnedBy(ctx, key, client.Options().Addr) {
+			return &CommandResult{Success: true, Result: key, Status: http.StatusOK, Slot: KeySlot(key)}
+		}
+	}
+	return &CommandResult{Success: true, Result: nil, Status: http.StatusOK, Slot: -1}
+}
+
+type errorClass int
+
+const (
+	errorFatal errorClass = iota
+	errorRedirect
+	errorRoleChanged
+	errorLoading
+	errorUnknown
+)
+
+func classifyError(err error) errorClass {
+	if err == nil {
+		return errorFatal
+	}
+	message := err.Error()
+	var untrusted *untrustedRedirectError
+	var circuit *nodeCircuitError
+	switch {
+	case errors.As(err, &untrusted):
+		return errorRedirect
+	case errors.As(err, &circuit):
+		return errorLoading
+	case strings.HasPrefix(message, "MOVED "):
+		return errorRedirect
+	case strings.HasPrefix(message, "READONLY "):
+		return errorRoleChanged
+	case strings.HasPrefix(message, "LOADING "), strings.Contains(message, "Cluster is not yet configured"):
+		return errorLoading
+	case isNetworkError(err):
+		return errorUnknown
+	default:
+		return errorFatal
 	}
 }
 
-// formatError formats Redis errors to match the original implementation
+func errorClassName(class errorClass) string {
+	switch class {
+	case errorRedirect:
+		return "moved"
+	case errorRoleChanged:
+		return "readonly"
+	case errorLoading:
+		return "loading"
+	case errorUnknown:
+		return "unknown"
+	default:
+		return "fatal"
+	}
+}
+
+func isNetworkError(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func statusForError(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	message := err.Error()
+	switch {
+	case strings.HasPrefix(message, "CROSSSLOT "), strings.Contains(message, "wrong number of arguments"):
+		return http.StatusBadRequest
+	case strings.HasPrefix(message, "NOAUTH "), strings.HasPrefix(message, "WRONGPASS "):
+		return http.StatusBadGateway
+	case strings.HasPrefix(message, "LOADING "), strings.HasPrefix(message, "READONLY "),
+		strings.HasPrefix(message, "MOVED "), strings.Contains(message, "Cluster is not yet configured"):
+		return http.StatusServiceUnavailable
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout
+	default:
+		return http.StatusBadRequest
+	}
+}
+
+func IsIdempotent(command string) bool {
+	switch strings.ToLower(command) {
+	case "get", "mget", "set", "setex", "psetex", "hset", "hmset", "del", "unlink",
+		"expire", "pexpire", "expireat", "pexpireat", "persist", "touch", "exists", "ttl",
+		"pttl", "type", "scan", "dbsize", "info", "randomkey", "sismember", "smismember",
+		"lrange", "hget", "hmget", "hgetall", "zrange", "zscore", "scard", "spublish", "ping":
+		return true
+	default:
+		return false
+	}
+}
+
+func transactionCommandAllowed(command string) bool {
+	switch strings.ToLower(command) {
+	case "multi", "exec", "discard", "watch", "unwatch", "select", "eval", "evalsha",
+		"script", "cluster", "client", "config", "info", "dbsize", "randomkey", "flushall", "flushdb":
+		return false
+	default:
+		return true
+	}
+}
+
+func commandKeys(command string, args []interface{}) ([]string, error) {
+	name := strings.ToLower(command)
+	if len(args) == 0 {
+		return nil, fmt.Errorf("%s requires a key", command)
+	}
+	switch name {
+	case "mget", "del", "unlink", "exists", "touch":
+		keys := make([]string, len(args))
+		for i, arg := range args {
+			keys[i] = fmt.Sprint(arg)
+		}
+		return keys, nil
+	case "mset", "msetnx":
+		if len(args)%2 != 0 {
+			return nil, fmt.Errorf("%s requires key/value pairs", command)
+		}
+		keys := make([]string, 0, len(args)/2)
+		for i := 0; i < len(args); i += 2 {
+			keys = append(keys, fmt.Sprint(args[i]))
+		}
+		return keys, nil
+	case "rename", "renamenx", "copy", "smove":
+		if len(args) < 2 {
+			return nil, fmt.Errorf("%s requires source and destination keys", command)
+		}
+		return []string{fmt.Sprint(args[0]), fmt.Sprint(args[1])}, nil
+	case "sinterstore", "sunionstore", "sdiffstore", "zunionstore", "zinterstore":
+		keys := make([]string, len(args))
+		for i, arg := range args {
+			keys[i] = fmt.Sprint(arg)
+		}
+		return keys, nil
+	default:
+		return []string{fmt.Sprint(args[0])}, nil
+	}
+}
+
+func commandSlot(command string, args []interface{}) int {
+	keys, err := commandKeys(command, args)
+	if err != nil || len(keys) == 0 {
+		return -1
+	}
+	return KeySlot(keys[0])
+}
+
+func failure(message string, status int) *CommandResult {
+	return &CommandResult{Success: false, Error: message, Status: status, Slot: -1}
+}
+
+func asInt64(value interface{}) (int64, bool) {
+	switch number := value.(type) {
+	case int:
+		return int64(number), true
+	case int64:
+		return number, true
+	case uint64:
+		return int64(number), true
+	case string:
+		parsed, err := strconv.ParseInt(number, 10, 64)
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
+}
+
 func formatError(err error) string {
 	if err == nil {
 		return ""
 	}
-
-	errStr := err.Error()
-
-	// Split by newlines and take the first line
-	lines := strings.Split(errStr, "\n")
-	if len(lines) > 0 {
-		errStr = lines[0]
-	}
-
-	// Remove carriage returns
-	errStr = strings.ReplaceAll(errStr, "\r", "")
-
-	// Remove common prefixes
-	errStr = strings.TrimPrefix(errStr, "Error: ")
-	errStr = strings.TrimPrefix(errStr, "-ERR ")
-
-	return errStr
+	message := strings.Split(err.Error(), "\n")[0]
+	message = strings.ReplaceAll(message, "\r", "")
+	message = strings.TrimPrefix(message, "Error: ")
+	message = strings.TrimPrefix(message, "-ERR ")
+	return message
 }
 
-// IsNumeric checks if a string is numeric
 func IsNumeric(s string) bool {
 	if s == "" {
 		return false
 	}
-
 	for _, r := range s {
-		if r < '0' || r > '9' {
-			if r != '.' && r != '-' && r != '+' {
-				return false
-			}
+		if (r < '0' || r > '9') && r != '.' && r != '-' && r != '+' {
+			return false
 		}
 	}
 	return true
 }
 
-// TransformArrayToObject transforms Redis array responses to objects when appropriate
 func TransformArrayToObject(cmdName string, result interface{}) interface{} {
 	arr, ok := result.([]interface{})
-	if !ok || len(arr) == 0 || len(arr)%2 != 0 {
+	if !ok || len(arr) == 0 || len(arr)%2 != 0 || strings.EqualFold(cmdName, "hmget") {
 		return result
 	}
-
-	// Commands that should always return arrays
-	forceArray := false
-	switch strings.ToLower(cmdName) {
-	case "hmget":
-		forceArray = true
-	}
-
-	if forceArray {
-		return result
-	}
-
-	// Check if we can convert to object
 	keys := make([]string, len(arr)/2)
 	values := make([]interface{}, len(arr)/2)
-
 	for i := 0; i < len(arr); i += 2 {
-		key, keyOk := arr[i].(string)
-		if !keyOk {
+		key, ok := arr[i].(string)
+		if !ok {
 			return result
 		}
-		keys[i/2] = key
-		values[i/2] = arr[i+1]
+		keys[i/2], values[i/2] = key, arr[i+1]
 	}
-
-	// Check if all keys are numeric and all values are numeric
-	allKeysNumeric := true
-	allValuesNumeric := true
-
+	allNumeric, differs := true, false
 	for i, key := range keys {
-		if !IsNumeric(key) {
-			allKeysNumeric = false
+		value, ok := values[i].(string)
+		if !IsNumeric(key) || !ok || !IsNumeric(value) {
+			allNumeric = false
 		}
-		if valueStr, ok := values[i].(string); !ok || !IsNumeric(valueStr) {
-			allValuesNumeric = false
+		if ok && key != value {
+			differs = true
 		}
 	}
-
-	// Check if keys and values differ
-	keysAndValuesDiffer := false
+	if !differs || allNumeric {
+		return result
+	}
+	object := make(map[string]interface{}, len(keys))
 	for i, key := range keys {
-		if valueStr, ok := values[i].(string); ok && key != valueStr {
-			keysAndValuesDiffer = true
-			break
-		}
+		object[key] = values[i]
 	}
-
-	// Only convert to object if conditions are met
-	if keysAndValuesDiffer && !(allKeysNumeric && allValuesNumeric) {
-		obj := make(map[string]interface{})
-		for i, key := range keys {
-			obj[key] = values[i]
-		}
-		return obj
-	}
-
-	return result
+	return object
 }

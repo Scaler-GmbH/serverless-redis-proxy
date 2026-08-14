@@ -22,11 +22,16 @@ import (
 )
 
 var (
-	tracer         trace.Tracer
-	meter          metric.Meter
-	requestCounter metric.Int64Counter
-	commandCounter metric.Int64Counter
-	errorCounter   metric.Int64Counter
+	tracer                trace.Tracer
+	meter                 metric.Meter
+	requestCounter        metric.Int64Counter
+	commandCounter        metric.Int64Counter
+	errorCounter          metric.Int64Counter
+	retryCounter          metric.Int64Counter
+	topologyCounter       metric.Int64Counter
+	unknownOutcomeCounter metric.Int64Counter
+	fanoutHistogram       metric.Int64Histogram
+	masterProbeCounter    metric.Int64Counter
 )
 
 // Init initializes OpenTelemetry
@@ -180,6 +185,52 @@ func setupMetricInstruments() {
 	if err != nil {
 		log.Printf("Failed to create error counter: %v", err)
 	}
+	retryCounter, _ = meter.Int64Counter("serverless_redis_proxy_backend_retries_total",
+		metric.WithDescription("Backend command retry attempts"))
+	topologyCounter, _ = meter.Int64Counter("serverless_redis_proxy_topology_reloads_total",
+		metric.WithDescription("Dragonfly topology reloads"))
+	unknownOutcomeCounter, _ = meter.Int64Counter("serverless_redis_proxy_unknown_outcomes_total",
+		metric.WithDescription("Non-idempotent writes with unknown outcome"))
+	fanoutHistogram, _ = meter.Int64Histogram("serverless_redis_proxy_fanout_width",
+		metric.WithDescription("Number of slots contacted by a fan-out command"))
+	masterProbeCounter, _ = meter.Int64Counter("serverless_redis_proxy_master_probes_total",
+		metric.WithDescription("Dragonfly master reachability and role probes"))
+}
+
+func TrackMasterProbe(address string, healthy bool) {
+	if masterProbeCounter != nil {
+		masterProbeCounter.Add(context.Background(), 1, metric.WithAttributes(
+			attribute.String("node", address), attribute.Bool("healthy", healthy)))
+	}
+}
+
+func TrackRetry(command, reason string) {
+	if retryCounter != nil {
+		retryCounter.Add(context.Background(), 1, metric.WithAttributes(
+			attribute.String("command", strings.ToLower(command)),
+			attribute.String("reason", reason),
+		))
+	}
+}
+
+func TrackTopologyReload(success bool) {
+	if topologyCounter != nil {
+		topologyCounter.Add(context.Background(), 1, metric.WithAttributes(attribute.Bool("success", success)))
+	}
+}
+
+func TrackUnknownOutcome(command string) {
+	if unknownOutcomeCounter != nil {
+		unknownOutcomeCounter.Add(context.Background(), 1,
+			metric.WithAttributes(attribute.String("command", strings.ToLower(command))))
+	}
+}
+
+func TrackFanout(command string, width int) {
+	if fanoutHistogram != nil {
+		fanoutHistogram.Record(context.Background(), int64(width),
+			metric.WithAttributes(attribute.String("command", strings.ToLower(command))))
+	}
 }
 
 // TrackRequest tracks HTTP requests
@@ -237,5 +288,24 @@ func WithRedisSpan(ctx context.Context, command string, fn func(context.Context)
 		return err
 	}
 
+	return nil
+}
+
+func WithRedisAttempt(ctx context.Context, command string, slot, retry int, fn func(context.Context) error) error {
+	if tracer == nil {
+		return fn(ctx)
+	}
+	spanCtx, span := tracer.Start(ctx, fmt.Sprintf("dragonfly.%s.attempt", command))
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("command", strings.ToLower(command)),
+		attribute.Int("slot", slot),
+		attribute.Int("retry", retry),
+	)
+	if err := fn(spanCtx); err != nil {
+		span.RecordError(err)
+		span.SetStatus(2, err.Error())
+		return err
+	}
 	return nil
 }

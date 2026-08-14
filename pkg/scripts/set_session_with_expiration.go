@@ -59,11 +59,8 @@ func SetSessionWithExpiration(ctx context.Context, pool *redis.ConnectionPool, d
 		Args:    []interface{}{sessionID, expirationTime},
 	})
 
-	// Execute pipeline
-	result, err := ExecutePipeline(ctx, pool, dbNumber, commands)
-	if err != nil {
-		return nil, fmt.Errorf("pipeline execution failed: %w", err)
-	}
+	// Execute atomically on the single slot/master that owns the session key.
+	result := pool.ExecuteTransaction(ctx, dbNumber, redis.TransactionRequest{Commands: commands})
 
 	// Check if pipeline was successful
 	if !result.Success {

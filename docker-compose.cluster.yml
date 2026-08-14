@@ -1,0 +1,93 @@
+name: redis-proxy-cluster
+
+services:
+  dragonfly-a:
+    image: docker.dragonflydb.io/dragonflydb/dragonfly:latest
+    command:
+      - --cluster_mode=yes
+      - --admin_port=16379
+      - --cluster_node_id=node-a
+      - --cluster_announce_ip=172.31.0.11
+      - --bind=0.0.0.0
+    networks:
+      dragonfly:
+        ipv4_address: 172.31.0.11
+
+  dragonfly-b:
+    image: docker.dragonflydb.io/dragonflydb/dragonfly:latest
+    command:
+      - --cluster_mode=yes
+      - --admin_port=16379
+      - --cluster_node_id=node-b
+      - --cluster_announce_ip=172.31.0.12
+      - --bind=0.0.0.0
+    networks:
+      dragonfly:
+        ipv4_address: 172.31.0.12
+
+  dragonfly-c:
+    image: docker.dragonflydb.io/dragonflydb/dragonfly:latest
+    command:
+      - --cluster_mode=yes
+      - --admin_port=16379
+      - --cluster_node_id=node-c
+      - --cluster_announce_ip=172.31.0.13
+      - --bind=0.0.0.0
+    networks:
+      dragonfly:
+        ipv4_address: 172.31.0.13
+
+  configure-cluster:
+    image: redis:7-alpine
+    depends_on:
+      - dragonfly-a
+      - dragonfly-b
+      - dragonfly-c
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        until redis-cli -h 172.31.0.11 -p 16379 PING; do sleep 1; done
+        CONFIG='[
+          {"slot_ranges":[{"start":0,"end":5460}],"master":{"id":"node-a","ip":"172.31.0.11","port":6379},"replicas":[]},
+          {"slot_ranges":[{"start":5461,"end":10922}],"master":{"id":"node-b","ip":"172.31.0.12","port":6379},"replicas":[]},
+          {"slot_ranges":[{"start":10923,"end":16383}],"master":{"id":"node-c","ip":"172.31.0.13","port":6379},"replicas":[]}
+        ]'
+        for HOST in 172.31.0.11 172.31.0.12 172.31.0.13; do
+          redis-cli -h "$$HOST" -p 16379 DFLYCLUSTER CONFIG "$$CONFIG"
+        done
+    networks:
+      - dragonfly
+
+  cluster-proxy:
+    build: .
+    depends_on:
+      configure-cluster:
+        condition: service_completed_successfully
+    environment:
+      REDIS_MODE: cluster
+      REDIS_SEEDS: 172.31.0.11:6379,172.31.0.12:6379,172.31.0.13:6379
+      REDIS_TOPOLOGY_CACHE: /state/topology.json
+      REDIS_SCRIPT_DIR: /scripts
+      BASIC_AUTH: test
+      OTEL_ENABLE: "false"
+    volumes:
+      - proxy-state:/state
+      - ./testdata/scripts:/scripts:ro
+    ports:
+      - "1338:1337"
+    networks:
+      - dragonfly
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:1337/readyz"]
+      interval: 5s
+      timeout: 2s
+      retries: 12
+
+networks:
+  dragonfly:
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
+
+volumes:
+  proxy-state:

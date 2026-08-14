@@ -1,8 +1,8 @@
 module serverless-redis-proxy
 
-go 1.23.0
+go 1.26.0
 
-toolchain go1.24.3
+toolchain go1.26.6
 
 require (
 	github.com/gorilla/mux v1.8.1

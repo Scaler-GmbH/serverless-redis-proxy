@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"serverless-redis-proxy/pkg/auth"
 	"serverless-redis-proxy/pkg/redis"
@@ -18,22 +22,28 @@ import (
 type Handler struct {
 	redisPool *redis.ConnectionPool
 	auth      *auth.BasicAuthMiddleware
+	maxBody   int64
 }
 
 // NewHandler creates a new handler instance
 func NewHandler(redisPool *redis.ConnectionPool, authMiddleware *auth.BasicAuthMiddleware) *Handler {
+	maxBody := int64(1 << 20)
+	if configured, err := strconv.ParseInt(os.Getenv("MAX_REQUEST_BODY_BYTES"), 10, 64); err == nil && configured > 0 {
+		maxBody = configured
+	}
 	return &Handler{
 		redisPool: redisPool,
 		auth:      authMiddleware,
+		maxBody:   maxBody,
 	}
 }
 
 // HandleRequest handles incoming HTTP requests
 func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
-	ctx := context.Background()
-
+	started := time.Now()
 	// Track request
 	telemetry.TrackRequest(r.Method)
+	r.Body = http.MaxBytesReader(w, r.Body, h.maxBody)
 
 	var cmd string
 	var payload interface{}
@@ -87,6 +97,18 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(r.Context(), h.redisPool.RequestTimeout())
+	defer cancel()
+	if strings.EqualFold(r.URL.Query().Get("retry"), "at-least-once") {
+		ctx = redis.WithAtLeastOnce(ctx)
+	}
+	if !h.redisPool.Acquire(ctx) {
+		w.Header().Set("Retry-After", "1")
+		h.writeErrorResponse(w, "proxy is at capacity or draining", http.StatusServiceUnavailable, sanitizedCmd.Command)
+		return
+	}
+	defer h.redisPool.Release()
+
 	// Track command
 	telemetry.TrackCommand(sanitizedCmd.Command)
 
@@ -94,11 +116,13 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	if strings.ToLower(sanitizedCmd.Command) == "evalsha" {
 		result, err := h.handleEvalsha(ctx, sanitizedCmd)
 		if err != nil {
-			// If script not found, fall through to regular Redis handling
-			if !strings.Contains(err.Error(), "not found") {
-				h.writeErrorResponse(w, err.Error(), http.StatusBadRequest, "EVALSHA")
+			backend := h.redisPool.ExecuteRegisteredScript(ctx, sanitizedCmd.DBNumber, sanitizedCmd.Args)
+			if backend.Success {
+				h.writeJSONResponse(w, map[string]interface{}{"EVALSHA": backend.Result}, "EVALSHA")
 				return
 			}
+			h.writeErrorResponse(w, backend.Error, backend.Status, "EVALSHA")
+			return
 		} else {
 			h.writeJSONResponse(w, map[string]interface{}{
 				sanitizedCmd.Command: result,
@@ -112,6 +136,10 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		h.handlePipeline(ctx, w, sanitizedCmd, payload)
 		return
 	}
+	if strings.EqualFold(sanitizedCmd.Command, "transaction") {
+		h.handleTransaction(ctx, w, sanitizedCmd, payload)
+		return
+	}
 
 	// Execute regular Redis command
 	result := h.redisPool.ExecuteCommand(ctx, sanitizedCmd.Command, sanitizedCmd.DBNumber, sanitizedCmd.Args...)
@@ -121,9 +149,23 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Redis-Call", sanitizedCmd.Command)
+	w.Header().Set("X-Proxy-Cluster-Mode", string(h.redisPool.Mode()))
+	w.Header().Set("X-Proxy-Retries", strconv.Itoa(result.Retries))
+	if result.Slot >= 0 {
+		w.Header().Set("X-Proxy-Slot", strconv.Itoa(result.Slot))
+	}
+	if result.Outcome != "" {
+		w.Header().Set("X-Proxy-Outcome", result.Outcome)
+	}
+	if result.Status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "1")
+	}
 	w.WriteHeader(result.Status)
 
-	json.NewEncoder(w).Encode(responseData)
+	_ = json.NewEncoder(w).Encode(responseData)
+	log.Printf("audit request_id=%q credential_id=%q command=%q status=%d retries=%d slot=%d duration=%s",
+		requestID(r), h.auth.Identity(r), strings.ToUpper(sanitizedCmd.Command), result.Status,
+		result.Retries, result.Slot, time.Since(started))
 }
 
 // handleEvalsha handles EVALSHA commands with script loading
@@ -179,8 +221,28 @@ func (h *Handler) handlePipeline(ctx context.Context, w http.ResponseWriter, cmd
 	// Return pipeline results
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Redis-Call", "PIPELINE")
+	w.Header().Set("X-Proxy-Cluster-Mode", string(h.redisPool.Mode()))
 	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(result.Result)
+	_ = json.NewEncoder(w).Encode(result.Result)
+}
+
+func (h *Handler) handleTransaction(ctx context.Context, w http.ResponseWriter, cmd *SanitizedCommand, payload interface{}) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		h.writeErrorResponse(w, "invalid transaction payload", http.StatusBadRequest, "TRANSACTION")
+		return
+	}
+	var request redis.TransactionRequest
+	if err := json.Unmarshal(data, &request); err != nil {
+		h.writeErrorResponse(w, "invalid transaction payload", http.StatusBadRequest, "TRANSACTION")
+		return
+	}
+	result := h.redisPool.ExecuteTransaction(ctx, cmd.DBNumber, request)
+	if !result.Success {
+		h.writeErrorResponse(w, result.Error, result.Status, "TRANSACTION")
+		return
+	}
+	h.writeJSONResponse(w, result.Result, "TRANSACTION")
 }
 
 // sanitizeRedisResponse formats Redis responses to match Webdis format
@@ -210,7 +272,7 @@ func (h *Handler) writeJSONResponse(w http.ResponseWriter, data interface{}, com
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Redis-Call", command)
 	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(data)
+	_ = json.NewEncoder(w).Encode(data)
 }
 
 // writeErrorResponse writes an error response
@@ -218,7 +280,14 @@ func (h *Handler) writeErrorResponse(w http.ResponseWriter, message string, stat
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Redis-Call", command)
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"error": message,
 	})
+}
+
+func requestID(r *http.Request) string {
+	if id := r.Header.Get("X-Request-ID"); id != "" {
+		return id
+	}
+	return fmt.Sprintf("%d", time.Now().UnixNano())
 }
