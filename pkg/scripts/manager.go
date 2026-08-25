@@ -22,6 +22,8 @@ func RegisterScript(hash string, fn ScriptFunction) {
 // ExecuteScript executes a script by its hash
 func ExecuteScript(ctx context.Context, pool *redis.ConnectionPool, scriptHash string, dbNumber int, args []interface{}) (interface{}, bool, error) {
 	if fn, exists := scriptRegistry[scriptHash]; exists {
+		// In prefix mode the original database number is kept so the nested
+		// ExecuteCommand/ExecutePipeline calls apply the db<N>: prefix.
 		collapsed := pool.CollapseDatabases() && dbNumber != 0
 		if collapsed {
 			dbNumber = 0

@@ -93,30 +93,30 @@ func TestAcquireBackpressure(t *testing.T) {
 
 func TestClusterDatabaseCollapse(t *testing.T) {
 	collapsing := &ConnectionPool{mode: ModeCluster, collapseDatabases: true}
-	effective, collapsed, rejection := collapsing.resolveDatabase(7)
-	if effective != 0 || !collapsed || rejection != nil {
-		t.Fatalf("enabled collapse = (%d, %t, %v), want (0, true, nil)", effective, collapsed, rejection)
+	effective, collapsed, prefix, rejection := collapsing.resolveDatabase(7)
+	if effective != 0 || !collapsed || prefix != "" || rejection != nil {
+		t.Fatalf("enabled collapse = (%d, %t, %q, %v), want (0, true, \"\", nil)", effective, collapsed, prefix, rejection)
 	}
 
 	strict := &ConnectionPool{mode: ModeCluster, collapseDatabases: false}
-	effective, collapsed, rejection = strict.resolveDatabase(7)
-	if effective != 7 || collapsed || rejection == nil || rejection.Status != http.StatusBadRequest {
-		t.Fatalf("disabled collapse = (%d, %t, %#v), want database 7 rejected with HTTP 400", effective, collapsed, rejection)
+	effective, collapsed, prefix, rejection = strict.resolveDatabase(7)
+	if effective != 7 || collapsed || prefix != "" || rejection == nil || rejection.Status != http.StatusBadRequest {
+		t.Fatalf("disabled collapse = (%d, %t, %q, %#v), want database 7 rejected with HTTP 400", effective, collapsed, prefix, rejection)
 	}
-	if result := collapsing.executeCommand(context.Background(), "SELECT", 0, "7"); !result.Success {
+	if result := collapsing.executeCommand(context.Background(), "SELECT", 0, "", "7"); !result.Success {
 		t.Fatalf("SELECT should be a no-op when collapse is enabled: %#v", result)
 	}
-	if result := collapsing.executeCommand(context.Background(), "SELECT", 0, "invalid"); result.Status != http.StatusBadRequest {
+	if result := collapsing.executeCommand(context.Background(), "SELECT", 0, "", "invalid"); result.Status != http.StatusBadRequest {
 		t.Fatalf("invalid SELECT should return HTTP 400: %#v", result)
 	}
-	if result := strict.executeCommand(context.Background(), "SELECT", 0, "7"); result.Status != http.StatusForbidden {
+	if result := strict.executeCommand(context.Background(), "SELECT", 0, "", "7"); result.Status != http.StatusForbidden {
 		t.Fatalf("SELECT should remain forbidden when collapse is disabled: %#v", result)
 	}
 
 	standalone := &ConnectionPool{mode: ModeStandalone, collapseDatabases: true}
-	effective, collapsed, rejection = standalone.resolveDatabase(7)
-	if effective != 7 || collapsed || rejection != nil {
-		t.Fatalf("standalone resolution = (%d, %t, %v), want (7, false, nil)", effective, collapsed, rejection)
+	effective, collapsed, prefix, rejection = standalone.resolveDatabase(7)
+	if effective != 7 || collapsed || prefix != "" || rejection != nil {
+		t.Fatalf("standalone resolution = (%d, %t, %q, %v), want (7, false, \"\", nil)", effective, collapsed, prefix, rejection)
 	}
 }
 

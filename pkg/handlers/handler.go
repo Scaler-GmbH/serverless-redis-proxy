@@ -120,6 +120,9 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 			if backend.DatabaseCollapsed {
 				w.Header().Set("X-Proxy-Database-Collapsed", "true")
 			}
+			if backend.DatabasePrefixed {
+				w.Header().Set("X-Proxy-Database-Prefixed", "true")
+			}
 			if backend.Success {
 				h.writeJSONResponse(w, map[string]interface{}{"EVALSHA": backend.Result}, "EVALSHA")
 				return
@@ -130,6 +133,9 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 			if collapsed {
 				w.Header().Set("X-Proxy-Database-Collapsed", "true")
 				telemetry.TrackDatabaseCollapse("evalsha")
+			}
+			if h.redisPool.PrefixDatabases() && sanitizedCmd.DBNumber != 0 {
+				w.Header().Set("X-Proxy-Database-Prefixed", "true")
 			}
 			h.writeJSONResponse(w, map[string]interface{}{
 				sanitizedCmd.Command: result,
@@ -161,6 +167,9 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	if result.DatabaseCollapsed {
 		w.Header().Set("X-Proxy-Database-Collapsed", "true")
 	}
+	if result.DatabasePrefixed {
+		w.Header().Set("X-Proxy-Database-Prefixed", "true")
+	}
 	if result.Slot >= 0 {
 		w.Header().Set("X-Proxy-Slot", strconv.Itoa(result.Slot))
 	}
@@ -173,9 +182,9 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(result.Status)
 
 	_ = json.NewEncoder(w).Encode(responseData)
-	log.Printf("audit request_id=%q credential_id=%q command=%q db=%d db_collapsed=%t status=%d retries=%d slot=%d duration=%s",
+	log.Printf("audit request_id=%q credential_id=%q command=%q db=%d db_collapsed=%t db_prefixed=%t status=%d retries=%d slot=%d duration=%s",
 		requestID(r), h.auth.Identity(r), strings.ToUpper(sanitizedCmd.Command), sanitizedCmd.DBNumber,
-		result.DatabaseCollapsed, result.Status, result.Retries, result.Slot, time.Since(started))
+		result.DatabaseCollapsed, result.DatabasePrefixed, result.Status, result.Retries, result.Slot, time.Since(started))
 }
 
 // handleEvalsha handles EVALSHA commands with script loading
@@ -225,6 +234,9 @@ func (h *Handler) handlePipeline(ctx context.Context, w http.ResponseWriter, cmd
 	if result.DatabaseCollapsed {
 		w.Header().Set("X-Proxy-Database-Collapsed", "true")
 	}
+	if result.DatabasePrefixed {
+		w.Header().Set("X-Proxy-Database-Prefixed", "true")
+	}
 
 	if !result.Success {
 		h.writeErrorResponse(w, result.Error, result.Status, "PIPELINE")
@@ -253,6 +265,9 @@ func (h *Handler) handleTransaction(ctx context.Context, w http.ResponseWriter, 
 	result := h.redisPool.ExecuteTransaction(ctx, cmd.DBNumber, request)
 	if result.DatabaseCollapsed {
 		w.Header().Set("X-Proxy-Database-Collapsed", "true")
+	}
+	if result.DatabasePrefixed {
+		w.Header().Set("X-Proxy-Database-Prefixed", "true")
 	}
 	if !result.Success {
 		h.writeErrorResponse(w, result.Error, result.Status, "TRANSACTION")

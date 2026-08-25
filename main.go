@@ -65,7 +65,9 @@ func main() {
 		log.Fatal("Failed to initialize Redis pool:", err)
 	}
 	defer redisPool.Close()
-	if redisPool.CollapseDatabases() {
+	if redisPool.PrefixDatabases() {
+		log.Println("Dragonfly cluster database prefixing is enabled; non-zero database paths map to database 0 with a db<N>: key prefix")
+	} else if redisPool.CollapseDatabases() {
 		log.Println("Dragonfly cluster database collapse is enabled; all database paths share database 0")
 	}
 
