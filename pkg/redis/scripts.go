@@ -64,19 +64,23 @@ func (p *ConnectionPool) preloadScripts(ctx context.Context) {
 // ExecuteRegisteredScript runs only operator-provisioned scripts. Arbitrary EVAL
 // is forbidden because Dragonfly allows Lua to forge MOVED error replies.
 func (p *ConnectionPool) ExecuteRegisteredScript(ctx context.Context, db int, args []interface{}) *CommandResult {
-	effectiveDB, collapsed, rejection := p.resolveDatabase(db)
+	effectiveDB, collapsed, prefix, rejection := p.resolveDatabase(db)
 	if rejection != nil {
 		return rejection
 	}
-	result := p.executeRegisteredScript(ctx, effectiveDB, args)
+	result := p.executeRegisteredScript(ctx, effectiveDB, prefix, args)
 	result.DatabaseCollapsed = collapsed
+	result.DatabasePrefixed = prefix != ""
 	if collapsed {
 		telemetry.TrackDatabaseCollapse("evalsha")
+	}
+	if prefix != "" {
+		telemetry.TrackDatabasePrefix("evalsha")
 	}
 	return result
 }
 
-func (p *ConnectionPool) executeRegisteredScript(ctx context.Context, db int, args []interface{}) *CommandResult {
+func (p *ConnectionPool) executeRegisteredScript(ctx context.Context, db int, prefix string, args []interface{}) *CommandResult {
 	if len(args) < 3 {
 		return failure("EVALSHA requires sha, numkeys, and at least one key", http.StatusBadRequest)
 	}
@@ -88,6 +92,12 @@ func (p *ConnectionPool) executeRegisteredScript(ctx context.Context, db int, ar
 	numKeys, err := strconv.Atoi(fmt.Sprint(args[1]))
 	if err != nil || numKeys <= 0 || len(args) < 2+numKeys {
 		return failure("registered scripts require numkeys > 0 and declared keys", http.StatusBadRequest)
+	}
+	if prefix != "" {
+		args = append([]interface{}(nil), args...)
+		for i := range numKeys {
+			args[2+i] = prefix + fmt.Sprint(args[2+i])
+		}
 	}
 	keys := make([]string, numKeys)
 	for i := range numKeys {

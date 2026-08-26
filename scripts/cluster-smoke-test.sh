@@ -53,4 +53,44 @@ curl -fsS -D "$headers" -o "$body" -u "$AUTH" -H 'Content-Type: application/json
 tr -d '\r' <"$headers" | grep -Fqi 'X-Proxy-Database-Collapsed: true'
 curl -fsS -u "$AUTH" "$BASE_URL/SELECT/3" | grep -Fqx '{"SELECT":{}}'
 
+# Optional: database auto-prefixing assertions. Point PROXY_PREFIX_URL at a
+# proxy started with CLUSTER_PREFIX_DATABASES=true to enable this section.
+if [ -n "${PROXY_PREFIX_URL:-}" ]; then
+  PREFIX_URL="$PROXY_PREFIX_URL"
+  curl -fsS --retry 30 --retry-delay 1 "$PREFIX_URL/readyz" >/dev/null
+
+  # Writes to database 4 land on database 0 under a db4: prefix.
+  curl -fsS -D "$headers" -o "$body" -u "$AUTH" "$PREFIX_URL/4/SET/prefixed-key/value4"
+  tr -d '\r' <"$headers" | grep -Fqi 'X-Proxy-Database-Prefixed: true'
+  test "$(curl -fsS -u "$AUTH" "$PREFIX_URL/4/GET/prefixed-key")" = '{"GET":"value4"}'
+  test "$(curl -fsS -u "$AUTH" "$PREFIX_URL/0/GET/db4:prefixed-key")" = '{"GET":"value4"}'
+  test "$(curl -fsS -u "$AUTH" "$PREFIX_URL/0/GET/prefixed-key")" = '{"GET":null}'
+
+  # SCAN in database 4 returns unprefixed key names only.
+  scan="$(curl -fsS -u "$AUTH" "$PREFIX_URL/4/SCAN/0/COUNT/1000")"
+  printf '%s' "$scan" | grep -Fq '"prefixed-key"'
+  ! printf '%s' "$scan" | grep -Fq 'db4:'
+
+  # SCAN in database 0 hides other databases' prefixed keys.
+  curl -fsS -u "$AUTH" "$PREFIX_URL/0/SET/plain-key/value0" >/dev/null
+  scan="$(curl -fsS -u "$AUTH" "$PREFIX_URL/0/SCAN/0/COUNT/1000")"
+  printf '%s' "$scan" | grep -Fq '"plain-key"'
+  ! printf '%s' "$scan" | grep -Fq 'db4:prefixed-key'
+
+  # Pipelines and transactions are prefixed as a unit.
+  curl -fsS -D "$headers" -o "$body" -u "$AUTH" -H 'Content-Type: application/json' \
+    -d '[["GET","prefixed-key"]]' "$PREFIX_URL/4/PIPELINE"
+  tr -d '\r' <"$headers" | grep -Fqi 'X-Proxy-Database-Prefixed: true'
+  curl -fsS -D "$headers" -o "$body" -u "$AUTH" -H 'Content-Type: application/json' \
+    -d '{"commands":[{"command":"SET","args":["{txn}:value","ok"]},{"command":"INCR","args":["{txn}:version"]}]}' \
+    "$PREFIX_URL/4/TRANSACTION"
+  tr -d '\r' <"$headers" | grep -Fqi 'X-Proxy-Database-Prefixed: true'
+  test "$(curl -fsS -u "$AUTH" "$PREFIX_URL/0/GET/db4:%7Btxn%7D:value")" = '{"GET":"ok"}'
+
+  # SELECT stays a no-op; the namespace always comes from the URL path.
+  curl -fsS -u "$AUTH" "$PREFIX_URL/SELECT/3" | grep -Fqx '{"SELECT":{}}'
+
+  echo "Dragonfly cluster database-prefix smoke tests passed"
+fi
+
 echo "Dragonfly cluster smoke tests passed"

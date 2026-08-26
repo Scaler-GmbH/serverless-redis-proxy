@@ -29,6 +29,7 @@ type CommandResult struct {
 	Slot              int         `json:"-"`
 	Outcome           string      `json:"-"`
 	DatabaseCollapsed bool        `json:"-"`
+	DatabasePrefixed  bool        `json:"-"`
 }
 
 type PipelineCommand struct {
@@ -53,29 +54,40 @@ func atLeastOnce(ctx context.Context) bool {
 }
 
 func (p *ConnectionPool) ExecuteCommand(ctx context.Context, command string, dbNumber int, args ...interface{}) *CommandResult {
-	effectiveDB, collapsed, rejection := p.resolveDatabase(dbNumber)
+	effectiveDB, collapsed, prefix, rejection := p.resolveDatabase(dbNumber)
 	if rejection != nil {
 		return rejection
 	}
-	result := p.executeCommand(ctx, command, effectiveDB, args...)
+	result := p.executeCommand(ctx, command, effectiveDB, prefix, args...)
 	result.DatabaseCollapsed = collapsed
+	result.DatabasePrefixed = prefix != ""
 	if collapsed {
 		telemetry.TrackDatabaseCollapse(command)
+	}
+	if prefix != "" {
+		telemetry.TrackDatabasePrefix(command)
 	}
 	return result
 }
 
-func (p *ConnectionPool) executeCommand(ctx context.Context, command string, dbNumber int, args ...interface{}) *CommandResult {
+func (p *ConnectionPool) executeCommand(ctx context.Context, command string, dbNumber int, prefix string, args ...interface{}) *CommandResult {
 	if !IsCommandAllowed(command, args) {
 		return failure("Command not allowed.", http.StatusForbidden)
 	}
 	name := strings.ToLower(command)
+	if prefix != "" {
+		rewritten, err := prefixCommandArgs(name, args, prefix)
+		if err != nil {
+			return failure(err.Error(), http.StatusBadRequest)
+		}
+		args = rewritten
+	}
 	if p.IsCluster() {
 		if name == "publish" {
 			return failure("Dragonfly cluster mode supports sharded SPUBLISH, not global PUBLISH", http.StatusForbidden)
 		}
 		if name == "select" {
-			if !p.CollapseDatabases() {
+			if !p.CollapseDatabases() && !p.PrefixDatabases() {
 				return failure(command+" is not supported in Dragonfly cluster mode", http.StatusForbidden)
 			}
 			if len(args) != 1 {
@@ -94,13 +106,13 @@ func (p *ConnectionPool) executeCommand(ctx context.Context, command string, dbN
 		case "mget", "mset", "del", "unlink", "exists", "touch":
 			return p.executeFanout(ctx, name, args)
 		case "scan":
-			return p.executeClusterScan(ctx, args)
+			return p.executeClusterScan(ctx, prefix, args)
 		case "dbsize":
 			return p.executeOnMasters(ctx, "dbsize", args, reduceSum)
 		case "info":
 			return p.executeOnMasters(ctx, "info", args, reduceInfo)
 		case "randomkey":
-			return p.executeClusterRandomKey(ctx)
+			return p.executeClusterRandomKey(ctx, prefix)
 		case "script":
 			return failure("SCRIPT is operator-managed; use registered EVALSHA scripts", http.StatusForbidden)
 		}
@@ -201,25 +213,29 @@ func parseMoved(err error) (int, string, error) {
 }
 
 func (p *ConnectionPool) ExecutePipeline(ctx context.Context, dbNumber int, commands []PipelineCommand) *CommandResult {
-	effectiveDB, collapsed, rejection := p.resolveDatabase(dbNumber)
+	effectiveDB, collapsed, prefix, rejection := p.resolveDatabase(dbNumber)
 	if rejection != nil {
 		return rejection
 	}
-	result := p.executePipeline(ctx, effectiveDB, commands)
+	result := p.executePipeline(ctx, effectiveDB, prefix, commands)
 	result.DatabaseCollapsed = collapsed
+	result.DatabasePrefixed = prefix != ""
 	if collapsed {
 		telemetry.TrackDatabaseCollapse("pipeline")
+	}
+	if prefix != "" {
+		telemetry.TrackDatabasePrefix("pipeline")
 	}
 	return result
 }
 
-func (p *ConnectionPool) executePipeline(ctx context.Context, dbNumber int, commands []PipelineCommand) *CommandResult {
+func (p *ConnectionPool) executePipeline(ctx context.Context, dbNumber int, prefix string, commands []PipelineCommand) *CommandResult {
 	if len(commands) > p.maxPipeline {
 		return failure(fmt.Sprintf("pipeline exceeds MAX_PIPELINE_COMMANDS (%d)", p.maxPipeline), http.StatusRequestEntityTooLarge)
 	}
 	results := make([]interface{}, len(commands))
 	for index, command := range commands {
-		result := p.executeCommand(ctx, command.Command, dbNumber, command.Args...)
+		result := p.executeCommand(ctx, command.Command, dbNumber, prefix, command.Args...)
 		if result.Success {
 			results[index] = map[string]interface{}{"result": result.Result}
 		} else {
@@ -230,24 +246,44 @@ func (p *ConnectionPool) executePipeline(ctx context.Context, dbNumber int, comm
 }
 
 func (p *ConnectionPool) ExecuteTransaction(ctx context.Context, dbNumber int, request TransactionRequest) *CommandResult {
-	effectiveDB, collapsed, rejection := p.resolveDatabase(dbNumber)
+	effectiveDB, collapsed, prefix, rejection := p.resolveDatabase(dbNumber)
 	if rejection != nil {
 		return rejection
 	}
-	result := p.executeTransaction(ctx, effectiveDB, request)
+	result := p.executeTransaction(ctx, effectiveDB, prefix, request)
 	result.DatabaseCollapsed = collapsed
+	result.DatabasePrefixed = prefix != ""
 	if collapsed {
 		telemetry.TrackDatabaseCollapse("transaction")
+	}
+	if prefix != "" {
+		telemetry.TrackDatabasePrefix("transaction")
 	}
 	return result
 }
 
-func (p *ConnectionPool) executeTransaction(ctx context.Context, dbNumber int, request TransactionRequest) *CommandResult {
+func (p *ConnectionPool) executeTransaction(ctx context.Context, dbNumber int, prefix string, request TransactionRequest) *CommandResult {
 	if !p.IsCluster() {
 		return p.executeStandaloneTransaction(ctx, dbNumber, request)
 	}
 	if len(request.Commands) == 0 {
 		return failure("transaction requires at least one command", http.StatusBadRequest)
+	}
+	if prefix != "" {
+		watch := make([]string, len(request.Watch))
+		for i, key := range request.Watch {
+			watch[i] = prefix + key
+		}
+		request.Watch = watch
+		commands := make([]PipelineCommand, len(request.Commands))
+		for i, command := range request.Commands {
+			rewritten, err := prefixCommandArgs(strings.ToLower(command.Command), command.Args, prefix)
+			if err != nil {
+				return failure(err.Error(), http.StatusBadRequest)
+			}
+			commands[i] = PipelineCommand{Command: command.Command, Args: rewritten}
+		}
+		request.Commands = commands
 	}
 	keys := append([]string(nil), request.Watch...)
 	for _, command := range request.Commands {
@@ -402,7 +438,7 @@ type scanCursor struct {
 	Index      int               `json:"i"`
 }
 
-func (p *ConnectionPool) executeClusterScan(ctx context.Context, args []interface{}) *CommandResult {
+func (p *ConnectionPool) executeClusterScan(ctx context.Context, prefix string, args []interface{}) *CommandResult {
 	cursor := scanCursor{Generation: p.topologyGen.Load(), Cursors: map[string]uint64{}}
 	raw := "0"
 	if len(args) > 0 {
@@ -429,7 +465,14 @@ func (p *ConnectionPool) executeClusterScan(ctx context.Context, args []interfac
 		sort.Strings(nodes)
 		cursor.Nodes = nodes
 	}
-	options := scanOptions(args[1:])
+	var optionArgs []interface{}
+	if len(args) > 1 {
+		optionArgs = args[1:]
+	}
+	options := scanOptions(optionArgs)
+	if prefix != "" {
+		options.match = prefix + options.match
+	}
 	var keys []string
 	for cursor.Index < len(cursor.Nodes) && len(keys) < options.count {
 		addr := cursor.Nodes[cursor.Index]
@@ -451,9 +494,19 @@ func (p *ConnectionPool) executeClusterScan(ctx context.Context, args []interfac
 			return failure(formatError(scanErr), statusForError(scanErr))
 		}
 		for _, key := range page {
-			if p.slotOwnedBy(ctx, key, addr) {
-				keys = append(keys, key)
+			if !p.slotOwnedBy(ctx, key, addr) {
+				continue
 			}
+			if prefix != "" {
+				keys = append(keys, strings.TrimPrefix(key, prefix))
+				continue
+			}
+			// In prefix mode, database 0 is the unprefixed namespace: hide
+			// other databases' prefixed keys from its scans.
+			if p.PrefixDatabases() && hasDatabasePrefix(key) {
+				continue
+			}
+			keys = append(keys, key)
 		}
 		cursor.Cursors[addr] = next
 		if next == 0 {
@@ -568,7 +621,7 @@ func reduceInfo(values map[string]interface{}) (interface{}, error) {
 	return result.String(), nil
 }
 
-func (p *ConnectionPool) executeClusterRandomKey(ctx context.Context) *CommandResult {
+func (p *ConnectionPool) executeClusterRandomKey(ctx context.Context, prefix string) *CommandResult {
 	var nodes []*goredis.Client
 	_ = p.cluster.ForEachMaster(ctx, func(_ context.Context, client *goredis.Client) error {
 		nodes = append(nodes, client)
@@ -576,9 +629,19 @@ func (p *ConnectionPool) executeClusterRandomKey(ctx context.Context) *CommandRe
 	})
 	for _, client := range nodes {
 		key, err := client.RandomKey(ctx).Result()
-		if err == nil && key != "" && p.slotOwnedBy(ctx, key, client.Options().Addr) {
-			return &CommandResult{Success: true, Result: key, Status: http.StatusOK, Slot: KeySlot(key)}
+		if err != nil || key == "" || !p.slotOwnedBy(ctx, key, client.Options().Addr) {
+			continue
 		}
+		if prefix != "" {
+			if !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			return &CommandResult{Success: true, Result: strings.TrimPrefix(key, prefix), Status: http.StatusOK, Slot: KeySlot(key)}
+		}
+		if p.PrefixDatabases() && hasDatabasePrefix(key) {
+			continue
+		}
+		return &CommandResult{Success: true, Result: key, Status: http.StatusOK, Slot: KeySlot(key)}
 	}
 	return &CommandResult{Success: true, Result: nil, Status: http.StatusOK, Slot: -1}
 }
@@ -715,6 +778,117 @@ func commandKeys(command string, args []interface{}) ([]string, error) {
 	default:
 		return []string{fmt.Sprint(args[0])}, nil
 	}
+}
+
+// keylessCommands never receive a key prefix: they either take no key
+// arguments, are database-global, use subcommand syntax where args[0] is not a
+// key, or (SCAN/RANDOMKEY/EVALSHA) get dedicated prefix handling elsewhere.
+var keylessCommands = map[string]bool{
+	"ping": true, "echo": true, "select": true, "auth": true, "hello": true,
+	"info": true, "dbsize": true, "scan": true, "randomkey": true,
+	"eval": true, "evalsha": true, "script": true,
+	"publish": true, "spublish": true,
+	"cluster": true, "client": true, "config": true, "command": true,
+	"time": true, "wait": true, "readonly": true, "readwrite": true,
+	"flushdb": true, "flushall": true,
+	"object": true, "xinfo": true, "xgroup": true, "memory": true,
+	"latency": true, "slowlog": true, "acl": true, "debug": true,
+}
+
+// prefixCommandArgs returns a copy of args with prefix applied to every key
+// position of the command. Keyless commands pass through unchanged.
+func prefixCommandArgs(command string, args []interface{}, prefix string) ([]interface{}, error) {
+	if prefix == "" || len(args) == 0 {
+		return args, nil
+	}
+	name := strings.ToLower(command)
+	if keylessCommands[name] {
+		return args, nil
+	}
+	out := append([]interface{}(nil), args...)
+	prefixAt := func(i int) { out[i] = prefix + fmt.Sprint(out[i]) }
+	switch name {
+	case "mget", "del", "unlink", "exists", "touch",
+		"sinter", "sunion", "sdiff", "sinterstore", "sunionstore", "sdiffstore",
+		"pfcount", "pfmerge", "watch":
+		for i := range out {
+			prefixAt(i)
+		}
+	case "mset", "msetnx":
+		if len(out)%2 != 0 {
+			return nil, fmt.Errorf("%s requires key/value pairs", command)
+		}
+		for i := 0; i < len(out); i += 2 {
+			prefixAt(i)
+		}
+	case "rename", "renamenx", "copy", "smove", "lmove", "rpoplpush", "zrangestore", "lcs":
+		if len(out) < 2 {
+			return nil, fmt.Errorf("%s requires source and destination keys", command)
+		}
+		prefixAt(0)
+		prefixAt(1)
+	case "zunionstore", "zinterstore", "zdiffstore":
+		// destination numkeys key [key ...] [WEIGHTS ...] [AGGREGATE ...]
+		numKeys, err := parseNumKeys(out, 1)
+		if err != nil {
+			return nil, fmt.Errorf("%s requires a valid numkeys argument", command)
+		}
+		prefixAt(0)
+		for i := 0; i < numKeys; i++ {
+			prefixAt(2 + i)
+		}
+	case "zunion", "zinter", "zdiff", "sintercard", "lmpop", "zmpop":
+		// numkeys key [key ...] [options ...]
+		numKeys, err := parseNumKeys(out, 0)
+		if err != nil {
+			return nil, fmt.Errorf("%s requires a valid numkeys argument", command)
+		}
+		for i := 0; i < numKeys; i++ {
+			prefixAt(1 + i)
+		}
+	case "xread":
+		// [COUNT n] STREAMS key [key ...] id [id ...]
+		streams := -1
+		for i, arg := range out {
+			if strings.EqualFold(fmt.Sprint(arg), "streams") {
+				streams = i
+				break
+			}
+		}
+		if streams < 0 || (len(out)-streams-1)%2 != 0 {
+			return nil, fmt.Errorf("%s requires STREAMS followed by matching keys and ids", command)
+		}
+		for i := streams + 1; i <= streams+(len(out)-streams-1)/2; i++ {
+			prefixAt(i)
+		}
+	default:
+		prefixAt(0)
+	}
+	return out, nil
+}
+
+func parseNumKeys(args []interface{}, position int) (int, error) {
+	if len(args) <= position {
+		return 0, fmt.Errorf("missing numkeys")
+	}
+	numKeys, err := strconv.Atoi(fmt.Sprint(args[position]))
+	if err != nil || numKeys <= 0 || len(args) < position+1+numKeys {
+		return 0, fmt.Errorf("invalid numkeys")
+	}
+	return numKeys, nil
+}
+
+// hasDatabasePrefix reports whether key carries any db<N>: namespace prefix.
+func hasDatabasePrefix(key string) bool {
+	rest, ok := strings.CutPrefix(key, "db")
+	if !ok {
+		return false
+	}
+	digits := 0
+	for digits < len(rest) && rest[digits] >= '0' && rest[digits] <= '9' {
+		digits++
+	}
+	return digits > 0 && digits < len(rest) && rest[digits] == ':'
 }
 
 func commandSlot(command string, args []interface{}) int {

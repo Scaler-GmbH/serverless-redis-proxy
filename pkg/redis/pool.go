@@ -60,6 +60,7 @@ type ConnectionPool struct {
 	queueTimeout      time.Duration
 	stateFile         string
 	collapseDatabases bool
+	prefixDatabases   bool
 }
 
 // NewConnectionPool creates and validates a process-lifetime backend.
@@ -72,6 +73,10 @@ func NewConnectionPool() (*ConnectionPool, error) {
 	}
 
 	collapseDatabases, err := envBool("CLUSTER_COLLAPSE_DATABASES", true)
+	if err != nil {
+		return nil, err
+	}
+	prefixDatabases, err := envBool("CLUSTER_PREFIX_DATABASES", false)
 	if err != nil {
 		return nil, err
 	}
@@ -92,6 +97,7 @@ func NewConnectionPool() (*ConnectionPool, error) {
 		queueTimeout:      time.Duration(envInt("BACKPRESSURE_QUEUE_TIMEOUT_MS", 250)) * time.Millisecond,
 		stateFile:         env("REDIS_TOPOLOGY_CACHE", ""),
 		collapseDatabases: collapseDatabases,
+		prefixDatabases:   prefixDatabases,
 	}
 	p.inflight = make(chan struct{}, p.maxInFlight)
 	p.queue = make(chan struct{}, envInt("MAX_QUEUE", 256))
@@ -546,21 +552,43 @@ func envBool(key string, fallback bool) (bool, error) {
 	return parsed, nil
 }
 
-func (p *ConnectionPool) resolveDatabase(db int) (int, bool, *CommandResult) {
+// resolveDatabase maps a requested logical database to the effective backend
+// database, reporting whether it was collapsed and which key prefix (if any)
+// must be applied to namespace it.
+func (p *ConnectionPool) resolveDatabase(db int) (int, bool, string, *CommandResult) {
 	if !p.IsCluster() || db == 0 {
-		return db, false, nil
+		return db, false, "", nil
+	}
+	if p.prefixDatabases {
+		return 0, false, databasePrefix(db), nil
 	}
 	if p.collapseDatabases {
-		return 0, true, nil
+		return 0, true, "", nil
 	}
-	return db, false, failure(
+	return db, false, "", failure(
 		"Dragonfly cluster mode supports database 0 only; set CLUSTER_COLLAPSE_DATABASES=true to map non-zero databases to database 0",
 		http.StatusBadRequest,
 	)
 }
 
+// CollapseDatabases reports whether non-zero databases share database 0's
+// keyspace. Prefixing supersedes collapsing because prefixed databases keep
+// logical separation.
 func (p *ConnectionPool) CollapseDatabases() bool {
-	return p.IsCluster() && p.collapseDatabases
+	return p.IsCluster() && p.collapseDatabases && !p.prefixDatabases
+}
+
+// PrefixDatabases reports whether non-zero databases are namespaced onto
+// database 0 with a db<N>: key prefix.
+func (p *ConnectionPool) PrefixDatabases() bool {
+	return p.IsCluster() && p.prefixDatabases
+}
+
+func databasePrefix(db int) string {
+	if db == 0 {
+		return ""
+	}
+	return fmt.Sprintf("db%d:", db)
 }
 
 func envDuration(key string, fallback time.Duration) time.Duration {

@@ -7,7 +7,7 @@ This is a Go implementation of a serverless redis proxy server, providing an HTT
 - **HTTP Interface to Redis**: Provides a REST-like HTTP interface to Redis
 - **Webdis Compatibility**: Compatible with Webdis HTTP Redis interface
 - **Dragonfly Cluster Support**: Transparent HTTP access to a multi-master Dragonfly cluster
-- **Database Compatibility**: Standalone/emulated modes preserve logical databases; cluster mode can collapse legacy database paths onto database 0
+- **Database Compatibility**: Standalone/emulated modes preserve logical databases; cluster mode can collapse legacy database paths onto database 0 or namespace them with automatic `db<N>:` key prefixes
 - **Pipeline Commands**: Support for Redis pipeline operations
 - **Atomic Transactions**: Same-slot `WATCH`/`MULTI`/`EXEC` in one HTTP request
 - **Transparent Fan-out**: Cross-slot `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`, and `TOUCH`
@@ -42,6 +42,17 @@ Important semantics:
   `X-Proxy-Database-Collapsed: true`, and `SELECT <db>` is accepted as a no-op. Set
   `CLUSTER_COLLAPSE_DATABASES=false` to reject non-zero database paths with HTTP 400
   and reject `SELECT` instead.
+- Alternatively, set `CLUSTER_PREFIX_DATABASES=true` to restore logical separation by
+  auto-prefixing keys: `/4/SET/mykey/v` stores backend key `db4:mykey` on database 0.
+  Database 0 stays unprefixed for backwards compatibility. The prefix is applied to
+  every key position (including pipelines, transactions, `WATCH` keys, and `EVALSHA`
+  key arguments) and stripped from `SCAN` and `RANDOMKEY` results; `SCAN` on database
+  0 hides other databases' prefixed keys. Prefixed requests include
+  `X-Proxy-Database-Prefixed: true`, and `SELECT <db>` remains a no-op (the namespace
+  always comes from the URL path). Prefixing supersedes `CLUSTER_COLLAPSE_DATABASES`.
+  Caveats: `DBSIZE` and `INFO` stay cluster-global across all namespaces, and keys
+  without client hash tags land on different slots per database, so multi-key
+  atomicity still requires shared hash tags (`db4:{user}:a` hashes on `user`).
 - Cross-slot fan-out is transparent but non-atomic. Commands whose correctness depends
   on atomicity (`MSETNX`, `RENAME`, `COPY`, `SMOVE`, store-style set/zset operations)
   remain same-slot only.
@@ -82,6 +93,9 @@ silently weaken Dragonfly transaction atomicity are rejected before dispatch.
 - `REDIS_TOPOLOGY_CACHE`: writable last-good seed cache.
 - `CLUSTER_COLLAPSE_DATABASES`: map non-zero database paths to database `0` in cluster
   mode (default `true`); set to `false` for strict HTTP 400 rejection.
+- `CLUSTER_PREFIX_DATABASES`: namespace non-zero database paths onto database `0`
+  with automatic `db<N>:` key prefixes in cluster mode (default `false`); supersedes
+  `CLUSTER_COLLAPSE_DATABASES` when enabled.
 - `REDIS_PASSWORD`: Dragonfly password.
 - `REDIS_TLS`, `REDIS_TLS_SERVER_NAME`, `REDIS_TLS_CA_FILE`,
   `REDIS_TLS_CERT_FILE`, `REDIS_TLS_KEY_FILE`: optional backend TLS/mTLS.

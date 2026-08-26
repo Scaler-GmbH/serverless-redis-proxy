@@ -20,19 +20,30 @@ The proprietary control plane is not a runtime dependency. Dragonfly's
 1. Real cluster mode has one keyspace. By default, database paths other than `/0/`
    are accepted but map to database 0 and return
    `X-Proxy-Database-Collapsed: true`. Callers that relied on logical database
-   separation must prefix keys to prevent collisions or set
-   `CLUSTER_COLLAPSE_DATABASES=false` to keep rejecting non-zero paths with HTTP 400.
-   While collapse is enabled, explicit `SELECT <db>` commands succeed as no-ops.
-2. `PING` no longer bypasses authentication. Use `/healthz` and `/readyz` for probes.
-3. Backend failover conditions now use HTTP 503/504 rather than HTTP 400.
-4. `X-Proxy-Retries`, `X-Proxy-Slot`, and `X-Proxy-Outcome` expose routing outcomes.
-5. Cross-slot `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`, and `TOUCH` are transparently
+   separation must prefix keys to prevent collisions, set
+   `CLUSTER_COLLAPSE_DATABASES=false` to keep rejecting non-zero paths with HTTP 400,
+   or set `CLUSTER_PREFIX_DATABASES=true` to have the proxy prefix keys automatically.
+   While collapse or prefixing is enabled, explicit `SELECT <db>` commands succeed as
+   no-ops.
+2. With `CLUSTER_PREFIX_DATABASES=true`, a request to `/4/SET/mykey/v` writes backend
+   key `db4:mykey` on database 0, restoring per-database logical separation. Database
+   0 stays unprefixed, so existing data remains readable without migration. Prefixed
+   requests return `X-Proxy-Database-Prefixed: true`. The prefix covers pipelines,
+   transactions, `WATCH` keys, and `EVALSHA` key arguments, and is stripped from
+   `SCAN`/`RANDOMKEY` results; database 0 scans hide other databases' prefixed keys.
+   `DBSIZE` and `INFO` remain cluster-global across all namespaces, and same-slot
+   atomicity still requires client hash tags (the prefix composes with them:
+   `db4:{user}:a` hashes on `user`). Prefixing supersedes collapsing.
+3. `PING` no longer bypasses authentication. Use `/healthz` and `/readyz` for probes.
+4. Backend failover conditions now use HTTP 503/504 rather than HTTP 400.
+5. `X-Proxy-Retries`, `X-Proxy-Slot`, and `X-Proxy-Outcome` expose routing outcomes.
+6. Cross-slot `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`, and `TOUCH` are transparently
    fanned out and are not atomic.
-6. Atomic multi-key operations, transactions, and scripts still require shared
+7. Atomic multi-key operations, transactions, and scripts still require shared
    Dragonfly hash tags.
-7. Arbitrary Lua, global pub/sub, blocking commands, cluster-administration commands,
+8. Arbitrary Lua, global pub/sub, blocking commands, cluster-administration commands,
    and node-local durability commands are rejected.
-8. `DBSIZE` is approximate while slots migrate.
+9. `DBSIZE` is approximate while slots migrate.
 
 ## Write retry policy
 

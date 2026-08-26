@@ -31,6 +31,7 @@ var (
 	topologyCounter         metric.Int64Counter
 	unknownOutcomeCounter   metric.Int64Counter
 	databaseCollapseCounter metric.Int64Counter
+	databasePrefixCounter   metric.Int64Counter
 	fanoutHistogram         metric.Int64Histogram
 	masterProbeCounter      metric.Int64Counter
 )
@@ -194,6 +195,8 @@ func setupMetricInstruments() {
 		metric.WithDescription("Non-idempotent writes with unknown outcome"))
 	databaseCollapseCounter, _ = meter.Int64Counter("serverless_redis_proxy_database_collapses_total",
 		metric.WithDescription("Requests whose non-zero database was mapped to database 0"))
+	databasePrefixCounter, _ = meter.Int64Counter("serverless_redis_proxy_database_prefixes_total",
+		metric.WithDescription("Requests whose non-zero database was namespaced with a db<N>: key prefix"))
 	fanoutHistogram, _ = meter.Int64Histogram("serverless_redis_proxy_fanout_width",
 		metric.WithDescription("Number of slots contacted by a fan-out command"))
 	masterProbeCounter, _ = meter.Int64Counter("serverless_redis_proxy_master_probes_total",
@@ -232,6 +235,13 @@ func TrackUnknownOutcome(command string) {
 func TrackDatabaseCollapse(command string) {
 	if databaseCollapseCounter != nil {
 		databaseCollapseCounter.Add(context.Background(), 1,
+			metric.WithAttributes(attribute.String("command", strings.ToLower(command))))
+	}
+}
+
+func TrackDatabasePrefix(command string) {
+	if databasePrefixCounter != nil {
+		databasePrefixCounter.Add(context.Background(), 1,
 			metric.WithAttributes(attribute.String("command", strings.ToLower(command))))
 	}
 }
